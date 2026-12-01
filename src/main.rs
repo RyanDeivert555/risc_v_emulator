@@ -1,5 +1,6 @@
 mod cpu;
 mod data_memory;
+mod fpu;
 mod instruction_memory;
 mod register_file;
 

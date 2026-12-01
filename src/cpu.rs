@@ -1,7 +1,8 @@
 use crate::{
-    data_memory::{AddrError, DataMemory},
+    data_memory::{AddrError, DataMemory, SignExtend},
+    fpu::{Fpu, FpuWidth},
     instruction_memory::{
-        AluOp, AluWidth, Condition, FetchError, Instruction, InstructionLoadError,
+        AluOp, AluWidth, Condition, FetchError, FpuOp, Instruction, InstructionLoadError,
         InstructionMemory,
     },
     register_file::RegisterFile,
@@ -10,6 +11,7 @@ use crate::{
 pub struct Cpu {
     instruction_memory: InstructionMemory,
     register_file: RegisterFile,
+    fpu: Fpu,
     data_memory: DataMemory,
     pc: u64,
 }
@@ -89,10 +91,10 @@ impl From<InstructionLoadError> for CpuCreationError {
     }
 }
 
-fn alu(lhs: u64, rhs: u64, mode: AluOp, width: AluWidth) -> u64 {
+fn alu(lhs: u64, rhs: u64, op: AluOp, width: AluWidth) -> u64 {
     use AluOp as Op;
 
-    match (mode, width) {
+    match (op, width) {
         (Op::Add, AluWidth::DoubleWord) => lhs.wrapping_add(rhs),
         (Op::Add, AluWidth::Word) => lhs.wrapping_add(rhs) as i32 as i64 as u64,
         (Op::Sub, AluWidth::DoubleWord) => lhs.wrapping_sub(rhs),
@@ -114,13 +116,7 @@ fn alu(lhs: u64, rhs: u64, mode: AluOp, width: AluWidth) -> u64 {
                     .cast_unsigned()
             }
         }
-        (Op::DivU, AluWidth::DoubleWord) => {
-            if rhs == 0 {
-                u64::MAX
-            } else {
-                lhs / rhs
-            }
-        }
+        (Op::DivU, AluWidth::DoubleWord) => lhs.checked_div(rhs).unwrap_or(u64::MAX),
         (Op::Rem, AluWidth::DoubleWord) => {
             if rhs == 0 {
                 lhs
@@ -130,13 +126,7 @@ fn alu(lhs: u64, rhs: u64, mode: AluOp, width: AluWidth) -> u64 {
                     .cast_unsigned()
             }
         }
-        (Op::RemU, AluWidth::DoubleWord) => {
-            if rhs == 0 {
-                lhs
-            } else {
-                lhs % rhs
-            }
-        }
+        (Op::RemU, AluWidth::DoubleWord) => lhs.checked_rem(rhs).unwrap_or(lhs),
         (Op::Mul, AluWidth::Word) => (lhs as u32).wrapping_mul(rhs as _) as i32 as i64 as u64,
         (Op::Div, AluWidth::Word) => {
             let rhs = rhs as i32;
@@ -204,9 +194,12 @@ impl Cpu {
         let mut register_file = RegisterFile::new();
         register_file.write(RegisterFile::STACK_PTR, ram_size);
 
+        let fpu = Fpu::new();
+
         Ok(Self {
             instruction_memory: code,
             register_file,
+            fpu,
             data_memory,
             pc,
         })
@@ -370,6 +363,20 @@ impl Cpu {
             let instruction_memory = InstructionMemory::from_bytes(&code, code_virtual_address)?;
 
             Self::build(instruction_memory, pc, data_memory, ram_size)
+        }
+    }
+
+    fn read_csr(&self, csr: u16) -> Option<u64> {
+        match csr {
+            0x001..=0x003 => self.fpu.read_csr(csr),
+            _ => None,
+        }
+    }
+
+    fn write_csr(&mut self, csr: u16, value: u64) -> bool {
+        match csr {
+            0x001..=0x003 => self.fpu.write_csr(csr, value),
+            _ => false,
         }
     }
 
@@ -689,6 +696,87 @@ impl Cpu {
                 return result;
             }
             Instruction::EBreak => return Ok(ExecutionResult::Breakpoint),
+            Instruction::FpuLoad {
+                rd,
+                rs1,
+                imm,
+                fpu_width,
+            } => {
+                let base = self.register_file.read(rs1);
+                let addr = base.wrapping_add(imm.cast_unsigned());
+                let data = self
+                    .data_memory
+                    .read(addr, fpu_width.into(), SignExtend::Zero)?;
+
+                self.fpu.write(rd, data, fpu_width);
+            }
+            Instruction::FpuStore {
+                rs1,
+                rs2,
+                imm,
+                fpu_width,
+            } => {
+                let base = self.register_file.read(rs1);
+                let value = self.fpu.read_raw(rs2);
+                let addr = base.wrapping_add(imm.cast_unsigned());
+
+                self.data_memory.write(addr, value, fpu_width.into())?;
+            }
+            Instruction::FpuFloatType {
+                rd,
+                rs1,
+                rs2,
+                rs3,
+                rm,
+                fpu_op,
+                fpu_width,
+            } => match fpu_op {
+                FpuOp::FromSignedWord
+                | FpuOp::FromUnsignedWord
+                | FpuOp::FromSignedDoubleWord
+                | FpuOp::FromUnsignedDoubleWord
+                | FpuOp::MoveIntToFloat => {
+                    let lhs = self.register_file.read(rs1);
+                    let result = self.fpu.fpu(lhs, 0, None, rm, fpu_op, fpu_width);
+                    self.fpu.write(rd, result, fpu_width);
+                }
+                FpuOp::ToSignedWord
+                | FpuOp::ToUnsignedWord
+                | FpuOp::ToSignedDoubleWord
+                | FpuOp::ToUnsignedDoubleWord
+                | FpuOp::Class => {
+                    let lhs = self.fpu.read(rs1, fpu_width);
+                    let result = self.fpu.fpu(lhs, 0, None, rm, fpu_op, fpu_width);
+                    self.register_file.write(rd, result);
+                }
+                FpuOp::MoveFloatToInt => {
+                    let lhs = self.fpu.read_raw(rs1);
+                    let result = self.fpu.fpu(lhs, 0, None, rm, fpu_op, fpu_width);
+                    self.register_file.write(rd, result);
+                }
+                FpuOp::Equal | FpuOp::LessThan | FpuOp::LessThanEqual => {
+                    let lhs = self.fpu.read(rs1, fpu_width);
+                    let rhs = self.fpu.read(rs2, fpu_width);
+                    let result = self.fpu.fpu(lhs, rhs, None, rm, fpu_op, fpu_width);
+                    self.register_file.write(rd, result);
+                }
+                FpuOp::ConvertFloat => {
+                    let src_width = match fpu_width {
+                        FpuWidth::Single => FpuWidth::Double,
+                        FpuWidth::Double => FpuWidth::Single,
+                    };
+                    let lhs = self.fpu.read(rs1, src_width);
+                    let result = self.fpu.fpu(lhs, 0, None, rm, fpu_op, fpu_width);
+                    self.fpu.write(rd, result, fpu_width);
+                }
+                _ => {
+                    let lhs = self.fpu.read(rs1, fpu_width);
+                    let rhs = self.fpu.read(rs2, fpu_width);
+                    let fuse = rs3.map(|r| self.fpu.read(r, fpu_width));
+                    let result = self.fpu.fpu(lhs, rhs, fuse, rm, fpu_op, fpu_width);
+                    self.fpu.write(rd, result, fpu_width);
+                }
+            },
         }
 
         self.pc = next_pc;
