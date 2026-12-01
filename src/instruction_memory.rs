@@ -820,8 +820,8 @@ impl Instruction {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum FetchError {
-    Misaligned,
-    OutOfRange,
+    Misaligned { pc: u64 },
+    OutOfRange { pc: u64 },
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -860,18 +860,18 @@ impl InstructionMemory {
 
     pub fn fetch(&self, pc: u64) -> Result<Instruction, FetchError> {
         if !pc.is_multiple_of(4) {
-            return Err(FetchError::Misaligned);
+            return Err(FetchError::Misaligned { pc });
         }
 
         let offset = pc
             .checked_sub(self.base_address)
-            .ok_or(FetchError::OutOfRange)?;
-        let idx = usize::try_from(offset / 4).map_err(|_| FetchError::OutOfRange)?;
+            .ok_or(FetchError::OutOfRange { pc })?;
+        let idx = usize::try_from(offset / 4).map_err(|_| FetchError::OutOfRange { pc })?;
 
         self.instructions
             .get(idx)
             .map(|&instr| Instruction::new(instr))
-            .ok_or(FetchError::OutOfRange)
+            .ok_or(FetchError::OutOfRange { pc })
     }
 }
 

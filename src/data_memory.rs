@@ -17,8 +17,8 @@ pub enum SignExtend {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum AddrError {
-    Misaligned,
-    OutOfRange,
+    Misaligned { addr: u64, proper_align: usize },
+    OutOfRange { addr: u64 },
 }
 
 fn range(
@@ -27,14 +27,21 @@ fn range(
     data_size: usize,
     data_align: usize,
 ) -> Result<Range<usize>, AddrError> {
-    let start = usize::try_from(addr).map_err(|_| AddrError::OutOfRange)?;
+    let start = usize::try_from(addr).map_err(|_| AddrError::OutOfRange { addr })?;
 
     if !start.is_multiple_of(data_align) {
-        return Err(AddrError::Misaligned);
+        return Err(AddrError::Misaligned {
+            addr,
+            proper_align: data_align,
+        });
     }
 
-    let len = count.checked_mul(data_size).ok_or(AddrError::OutOfRange)?;
-    let end = start.checked_add(len).ok_or(AddrError::OutOfRange)?;
+    let len = count
+        .checked_mul(data_size)
+        .ok_or(AddrError::OutOfRange { addr })?;
+    let end = start
+        .checked_add(len)
+        .ok_or(AddrError::OutOfRange { addr })?;
 
     Ok(start..end)
 }
@@ -69,12 +76,15 @@ impl DataMemory {
     }
 
     fn range_null_terminated(&self, addr: u64) -> Result<Range<usize>, AddrError> {
-        let start = usize::try_from(addr).map_err(|_| AddrError::OutOfRange)?;
-        let tail = self.as_bytes().get(start..).ok_or(AddrError::OutOfRange)?;
+        let start = usize::try_from(addr).map_err(|_| AddrError::OutOfRange { addr })?;
+        let tail = self
+            .as_bytes()
+            .get(start..)
+            .ok_or(AddrError::OutOfRange { addr })?;
         let pos = tail
             .iter()
             .position(|&c| c == 0)
-            .ok_or(AddrError::OutOfRange)?;
+            .ok_or(AddrError::OutOfRange { addr })?;
 
         Ok(start..start + pos + 1)
     }
@@ -82,7 +92,10 @@ impl DataMemory {
     pub fn read(&self, addr: u64, size: DataSize, extend: SignExtend) -> Result<u64, AddrError> {
         let range = range(addr, 1, size as _, size as _)?;
 
-        let src = self.as_bytes().get(range).ok_or(AddrError::OutOfRange)?;
+        let src = self
+            .as_bytes()
+            .get(range)
+            .ok_or(AddrError::OutOfRange { addr })?;
         let mut buffer = [0u8; 8];
         buffer[0..src.len()].copy_from_slice(src);
         let raw = u64::from_le_bytes(buffer);
@@ -103,7 +116,7 @@ impl DataMemory {
         let dest = self
             .as_bytes_mut()
             .get_mut(range)
-            .ok_or(AddrError::OutOfRange)?;
+            .ok_or(AddrError::OutOfRange { addr })?;
         let src = &data.to_le_bytes()[0..size as usize];
         dest.copy_from_slice(src);
 
@@ -113,7 +126,9 @@ impl DataMemory {
     pub fn bytes(&self, addr: u64, size: usize) -> Result<&[u8], AddrError> {
         let range = range(addr, size, DataSize::Byte as _, 1)?;
 
-        self.as_bytes().get(range).ok_or(AddrError::OutOfRange)
+        self.as_bytes()
+            .get(range)
+            .ok_or(AddrError::OutOfRange { addr })
     }
 
     pub fn bytes_mut(&mut self, addr: u64, size: usize) -> Result<&mut [u8], AddrError> {
@@ -121,13 +136,15 @@ impl DataMemory {
 
         self.as_bytes_mut()
             .get_mut(range)
-            .ok_or(AddrError::OutOfRange)
+            .ok_or(AddrError::OutOfRange { addr })
     }
 
     pub fn bytes_null_terminated(&self, addr: u64) -> Result<&[u8], AddrError> {
         let range = self.range_null_terminated(addr)?;
 
-        self.as_bytes().get(range).ok_or(AddrError::OutOfRange)
+        self.as_bytes()
+            .get(range)
+            .ok_or(AddrError::OutOfRange { addr })
     }
 
     pub fn raw_storage<T>(&self, addr: u64) -> Result<&[u8], AddrError> {
@@ -135,7 +152,9 @@ impl DataMemory {
         let align = std::mem::align_of::<T>();
         let range = range(addr, 1, data_size, align)?;
 
-        self.as_bytes().get(range).ok_or(AddrError::OutOfRange)
+        self.as_bytes()
+            .get(range)
+            .ok_or(AddrError::OutOfRange { addr })
     }
 
     pub fn raw_storage_mut<T>(&mut self, addr: u64) -> Result<&mut [u8], AddrError> {
@@ -145,7 +164,7 @@ impl DataMemory {
 
         self.as_bytes_mut()
             .get_mut(range)
-            .ok_or(AddrError::OutOfRange)
+            .ok_or(AddrError::OutOfRange { addr })
     }
 }
 
@@ -284,11 +303,17 @@ mod test {
         // HalfWord requires 2-byte alignment
         assert_eq!(
             dm.write(1, 0, DataSize::HalfWord),
-            Err(AddrError::Misaligned)
+            Err(AddrError::Misaligned {
+                addr: 1,
+                proper_align: 2
+            })
         );
         assert_eq!(
             dm.read(1, DataSize::HalfWord, SignExtend::Zero),
-            Err(AddrError::Misaligned)
+            Err(AddrError::Misaligned {
+                addr: 1,
+                proper_align: 2
+            })
         );
         assert!(dm.write(2, 0x1234, DataSize::HalfWord).is_ok());
 
@@ -296,11 +321,17 @@ mod test {
         for offset in [1, 2, 3] {
             assert_eq!(
                 dm.write(offset, 0, DataSize::Word),
-                Err(AddrError::Misaligned)
+                Err(AddrError::Misaligned {
+                    addr: offset,
+                    proper_align: 4
+                })
             );
             assert_eq!(
                 dm.read(offset, DataSize::Word, SignExtend::Zero),
-                Err(AddrError::Misaligned)
+                Err(AddrError::Misaligned {
+                    addr: offset,
+                    proper_align: 4
+                })
             );
         }
         assert!(dm.write(4, 0x1234_5678, DataSize::Word).is_ok());
@@ -308,11 +339,17 @@ mod test {
         // DoubleWord requires 8-byte alignment
         assert_eq!(
             dm.write(4, 0, DataSize::DoubleWord),
-            Err(AddrError::Misaligned)
+            Err(AddrError::Misaligned {
+                addr: 4,
+                proper_align: 8
+            })
         );
         assert_eq!(
             dm.read(4, DataSize::DoubleWord, SignExtend::Zero),
-            Err(AddrError::Misaligned)
+            Err(AddrError::Misaligned {
+                addr: 4,
+                proper_align: 8
+            })
         );
         assert!(
             dm.write(8, 0x1234_5678_9abc_def0, DataSize::DoubleWord)
@@ -320,10 +357,19 @@ mod test {
         );
 
         // raw_storage enforces T's alignment
-        assert_eq!(dm.raw_storage::<u32>(2).unwrap_err(), AddrError::Misaligned);
+        assert_eq!(
+            dm.raw_storage::<u32>(2).unwrap_err(),
+            AddrError::Misaligned {
+                addr: 2,
+                proper_align: 4
+            }
+        );
         assert_eq!(
             dm.raw_storage_mut::<u64>(4).unwrap_err(),
-            AddrError::Misaligned
+            AddrError::Misaligned {
+                addr: 4,
+                proper_align: 8
+            }
         );
     }
 
@@ -341,37 +387,49 @@ mod test {
         );
 
         // One step past the end of RAM
-        assert_eq!(dm.write(16, 0, DataSize::Byte), Err(AddrError::OutOfRange));
+        assert_eq!(
+            dm.write(16, 0, DataSize::Byte),
+            Err(AddrError::OutOfRange { addr: 16 })
+        );
         assert_eq!(
             dm.read(16, DataSize::Byte, SignExtend::Zero),
-            Err(AddrError::OutOfRange)
+            Err(AddrError::OutOfRange { addr: 16 })
         );
         assert_eq!(
             dm.write(16, 0, DataSize::HalfWord),
-            Err(AddrError::OutOfRange)
+            Err(AddrError::OutOfRange { addr: 16 })
         );
-        assert_eq!(dm.write(16, 0, DataSize::Word), Err(AddrError::OutOfRange));
+        assert_eq!(
+            dm.write(16, 0, DataSize::Word),
+            Err(AddrError::OutOfRange { addr: 16 })
+        );
         assert_eq!(
             dm.write(16, 0, DataSize::DoubleWord),
-            Err(AddrError::OutOfRange)
+            Err(AddrError::OutOfRange { addr: 16 })
         );
 
         // Address arithmetic overflow (0xffff_ffff_ffff_fffc is 4-byte aligned)
         assert_eq!(
             dm.read(u64::MAX - 3, DataSize::Word, SignExtend::Zero),
-            Err(AddrError::OutOfRange)
+            Err(AddrError::OutOfRange { addr: u64::MAX - 3 })
         );
 
         // Slice and raw_storage out-of-range checks
-        assert_eq!(dm.bytes(12, 5).unwrap_err(), AddrError::OutOfRange);
-        assert_eq!(dm.bytes_mut(16, 1).unwrap_err(), AddrError::OutOfRange);
+        assert_eq!(
+            dm.bytes(12, 5).unwrap_err(),
+            AddrError::OutOfRange { addr: 12 }
+        );
+        assert_eq!(
+            dm.bytes_mut(16, 1).unwrap_err(),
+            AddrError::OutOfRange { addr: 16 }
+        );
         assert_eq!(
             dm.raw_storage::<u64>(16).unwrap_err(),
-            AddrError::OutOfRange
+            AddrError::OutOfRange { addr: 16 }
         );
         assert_eq!(
             dm.raw_storage_mut::<u64>(16).unwrap_err(),
-            AddrError::OutOfRange
+            AddrError::OutOfRange { addr: 16 }
         );
     }
 
@@ -419,14 +477,14 @@ mod test {
         // Start address out of bounds
         assert_eq!(
             dm.bytes_null_terminated(16).unwrap_err(),
-            AddrError::OutOfRange
+            AddrError::OutOfRange { addr: 16 }
         );
 
         // No null terminator present before end of RAM
         dm.bytes_mut(0, 16)?.fill(b'a');
         assert_eq!(
             dm.bytes_null_terminated(0).unwrap_err(),
-            AddrError::OutOfRange
+            AddrError::OutOfRange { addr: 0 }
         );
 
         Ok(())

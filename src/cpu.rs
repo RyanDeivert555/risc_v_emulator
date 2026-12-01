@@ -26,14 +26,20 @@ pub enum CpuStepError {
 impl std::fmt::Display for CpuStepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InstructionMemory(FetchError::OutOfRange) => {
-                write!(f, "instruction out of range")
+            Self::InstructionMemory(FetchError::OutOfRange { pc }) => {
+                write!(f, "instruction out of range at pc 0x{:x}", pc)
             }
-            Self::InstructionMemory(FetchError::Misaligned) => {
-                write!(f, "misaliged instruction access")
+            Self::InstructionMemory(FetchError::Misaligned { pc }) => {
+                write!(f, "misaliged instruction access at pc 0x{:x}", pc)
             }
-            Self::DataMemory(AddrError::OutOfRange) => write!(f, "memory out of range"),
-            Self::DataMemory(AddrError::Misaligned) => write!(f, "misaligned memory access"),
+            Self::DataMemory(AddrError::OutOfRange { addr }) => {
+                write!(f, "memory out of range at address 0x{:x}", addr)
+            }
+            Self::DataMemory(AddrError::Misaligned { addr, proper_align }) => write!(
+                f,
+                "misaligned memory access at address {:x} needs an alignment of {}",
+                addr, proper_align
+            ),
             Self::UnsupportedSyscall(sys) => write!(f, "unsupported or invalid syscall: {}", sys),
         }
     }
@@ -876,7 +882,10 @@ mod test {
         cpu.register_file.write(RegisterFile::STACK_PTR, 0);
         assert!(
             cpu.run_test(program.len()).unwrap_err()
-                == CpuStepError::DataMemory(AddrError::Misaligned)
+                == CpuStepError::DataMemory(AddrError::Misaligned {
+                    addr: 10,
+                    proper_align: 4
+                })
         );
 
         let program = [
@@ -906,7 +915,7 @@ mod test {
         cpu.register_file.write(RegisterFile::STACK_PTR, 0);
         assert!(
             cpu.run_test(program.len()).unwrap_err()
-                == CpuStepError::DataMemory(AddrError::OutOfRange)
+                == CpuStepError::DataMemory(AddrError::OutOfRange { addr: 20 })
         );
     }
 
