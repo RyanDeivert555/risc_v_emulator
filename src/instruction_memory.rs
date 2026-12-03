@@ -42,36 +42,49 @@ pub enum AluWidth {
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum FpuOp {
-    FusedAdd,
-    FusedSub,
-    FusedNegateAdd,
-    FusedNegateSub,
+pub enum FpuArithmeticOp {
     Add,
     Sub,
     Mul,
     Div,
-    Sqrt,
-    SignInjection,
-    NegateSignInjection,
-    XorSignInjection,
-    Min,
-    Max,
-    ToSignedWord,
-    ToUnsignedWord,
-    ToSignedDoubleWord,
-    ToUnsignedDoubleWord,
-    FromSignedWord,
-    FromUnsignedWord,
-    FromSignedDoubleWord,
-    FromUnsignedDoubleWord,
-    ConvertFloat,
-    MoveFloatToInt,
-    MoveIntToFloat,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum FusedOp {
+    Add,
+    Sub,
+    NegateSub,
+    NegateAdd,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum SignInjectionOp {
+    Standard,
+    Negate,
+    Xor,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ToIntOp {
+    Signed,
+    Unsigned,
+    SignedDouble,
+    UnsignedDouble,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum FromIntOp {
+    Signed,
+    Unsigned,
+    SignedDouble,
+    UnsignedDouble,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum FpuCompare {
     Equal,
     LessThan,
-    LessThanEqual,
-    Class,
+    LessThanOrEqual,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -129,26 +142,105 @@ pub enum Instruction {
     Fence,
     ECall,
     EBreak,
-    FpuFloatType {
-        rd: u8,
-        rs1: u8,
-        rs2: u8,
-        rs3: Option<u8>,
-        rm: RoundingMode,
-        fpu_op: FpuOp,
-        fpu_width: FpuWidth,
-    },
     FpuLoad {
         rd: u8,
         rs1: u8,
         imm: i64,
-        fpu_width: FpuWidth,
+        width: FpuWidth,
     },
     FpuStore {
         rs1: u8,
         rs2: u8,
         imm: i64,
-        fpu_width: FpuWidth,
+        width: FpuWidth,
+    },
+    FpuFused {
+        rd: u8,
+        rs1: u8,
+        rs2: u8,
+        rs3: u8,
+        rm: RoundingMode,
+        op: FusedOp,
+        width: FpuWidth,
+    },
+    FpuArithmetic {
+        rd: u8,
+        rs1: u8,
+        rs2: u8,
+        rm: RoundingMode,
+        op: FpuArithmeticOp,
+        width: FpuWidth,
+    },
+    Sqrt {
+        rd: u8,
+        rs1: u8,
+        rm: RoundingMode,
+        width: FpuWidth,
+    },
+    SignInjection {
+        rd: u8,
+        rs1: u8,
+        rs2: u8,
+        op: SignInjectionOp,
+        width: FpuWidth,
+    },
+    Min {
+        rd: u8,
+        rs1: u8,
+        rs2: u8,
+        width: FpuWidth,
+    },
+    Max {
+        rd: u8,
+        rs1: u8,
+        rs2: u8,
+        width: FpuWidth,
+    },
+    FloatToInt {
+        rd: u8,
+        rs1: u8,
+        rm: RoundingMode,
+        op: ToIntOp,
+        width: FpuWidth,
+    },
+    IntToFloat {
+        rd: u8,
+        rs1: u8,
+        rm: RoundingMode,
+        op: FromIntOp,
+        width: FpuWidth,
+    },
+    DoubleToSingle {
+        rd: u8,
+        rs1: u8,
+        rm: RoundingMode,
+    },
+    SingleToDouble {
+        rd: u8,
+        rs1: u8,
+        rm: RoundingMode,
+    },
+    MoveFloatToInt {
+        rd: u8,
+        rs1: u8,
+        width: FpuWidth,
+    },
+    MoveIntToFloat {
+        rd: u8,
+        rs1: u8,
+        width: FpuWidth,
+    },
+    FloatCompare {
+        rd: u8,
+        rs1: u8,
+        rs2: u8,
+        op: FpuCompare,
+        width: FpuWidth,
+    },
+    Class {
+        rd: u8,
+        rs1: u8,
+        width: FpuWidth,
     },
 }
 
@@ -262,7 +354,7 @@ impl Instruction {
         // https://book.rvemu.app/instruction-set/01-rv64i.html
         // https://docs.riscv.org/reference/isa/v20260120/unpriv/intro.html
         match (f7, f3, op) {
-            // R-Type
+            // 32I
             (0x00, 0x0, 0b0110011) => Instruction::r_type(instr, AluOp::Add, AluWidth::DoubleWord),
             (0x20, 0x0, 0b0110011) => Instruction::r_type(instr, AluOp::Sub, AluWidth::DoubleWord),
             (0x00, 0x4, 0b0110011) => Instruction::r_type(instr, AluOp::Xor, AluWidth::DoubleWord),
@@ -273,7 +365,7 @@ impl Instruction {
             (0x20, 0x5, 0b0110011) => Instruction::r_type(instr, AluOp::Sra, AluWidth::DoubleWord),
             (0x00, 0x2, 0b0110011) => Instruction::r_type(instr, AluOp::Slt, AluWidth::DoubleWord),
             (0x00, 0x3, 0b0110011) => Instruction::r_type(instr, AluOp::Sltu, AluWidth::DoubleWord),
-            // Word
+            // 64I
             (0x00, 0x0, 0b0111011) => Instruction::r_type(instr, AluOp::Add, AluWidth::Word),
             (0x20, 0x0, 0b0111011) => Instruction::r_type(instr, AluOp::Sub, AluWidth::Word),
             (0x00, 0x1, 0b0111011) => Instruction::r_type(instr, AluOp::Sll, AluWidth::Word),
@@ -358,330 +450,264 @@ impl Instruction {
             (_, 0x3, 0b0000111) => Instruction::float_load(instr, FpuWidth::Double),
             (_, 0x2, 0b0100111) => Instruction::float_store(instr, FpuWidth::Single),
             (_, 0x3, 0b0100111) => Instruction::float_store(instr, FpuWidth::Double),
-            (f7, rm, 0b1000011) if f7 & 0b11 == 0 => Instruction::float_type(
+            (f7, rm, 0b1000011) if f7 & 0b11 == 0 => Instruction::float_fused(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FusedAdd,
+                FusedOp::Add,
                 FpuWidth::Single,
             ),
-            (f7, rm, 0b1000011) if f7 & 0b11 == 1 => Instruction::float_type(
+            (f7, rm, 0b1000011) if f7 & 0b11 == 1 => Instruction::float_fused(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FusedAdd,
+                FusedOp::Add,
                 FpuWidth::Double,
             ),
-            (f7, rm, 0b1000111) if f7 & 0b11 == 0 => Instruction::float_type(
+            (f7, rm, 0b1000111) if f7 & 0b11 == 0 => Instruction::float_fused(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FusedSub,
+                FusedOp::Sub,
                 FpuWidth::Single,
             ),
-            (f7, rm, 0b1000111) if f7 & 0b11 == 1 => Instruction::float_type(
+            (f7, rm, 0b1000111) if f7 & 0b11 == 1 => Instruction::float_fused(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FusedSub,
+                FusedOp::Sub,
                 FpuWidth::Double,
             ),
-            (f7, rm, 0b1001011) if f7 & 0b11 == 0 => Instruction::float_type(
+            (f7, rm, 0b1001011) if f7 & 0b11 == 0 => Instruction::float_fused(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FusedNegateSub,
+                FusedOp::NegateSub,
                 FpuWidth::Single,
             ),
-            (f7, rm, 0b1001011) if f7 & 0b11 == 1 => Instruction::float_type(
+            (f7, rm, 0b1001011) if f7 & 0b11 == 1 => Instruction::float_fused(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FusedNegateSub,
+                FusedOp::NegateSub,
                 FpuWidth::Double,
             ),
-            (f7, rm, 0b1001111) if f7 & 0b11 == 0 => Instruction::float_type(
+            (f7, rm, 0b1001111) if f7 & 0b11 == 0 => Instruction::float_fused(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FusedNegateAdd,
+                FusedOp::NegateAdd,
                 FpuWidth::Single,
             ),
-            (f7, rm, 0b1001111) if f7 & 0b11 == 1 => Instruction::float_type(
+            (f7, rm, 0b1001111) if f7 & 0b11 == 1 => Instruction::float_fused(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FusedNegateAdd,
+                FusedOp::NegateAdd,
                 FpuWidth::Double,
             ),
-            (0x00, rm, 0b1010011) => Instruction::float_type(
+            (0x00, rm, 0b1010011) => Instruction::float_arithmetic(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::Add,
+                FpuArithmeticOp::Add,
                 FpuWidth::Single,
             ),
-            (0x01, rm, 0b1010011) => Instruction::float_type(
+            (0x01, rm, 0b1010011) => Instruction::float_arithmetic(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::Add,
+                FpuArithmeticOp::Add,
                 FpuWidth::Double,
             ),
-            (0x04, rm, 0b1010011) => Instruction::float_type(
+            (0x04, rm, 0b1010011) => Instruction::float_arithmetic(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::Sub,
+                FpuArithmeticOp::Sub,
                 FpuWidth::Single,
             ),
-            (0x05, rm, 0b1010011) => Instruction::float_type(
+            (0x05, rm, 0b1010011) => Instruction::float_arithmetic(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::Sub,
+                FpuArithmeticOp::Sub,
                 FpuWidth::Double,
             ),
-            (0x08, rm, 0b1010011) => Instruction::float_type(
+            (0x08, rm, 0b1010011) => Instruction::float_arithmetic(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::Mul,
+                FpuArithmeticOp::Mul,
                 FpuWidth::Single,
             ),
-            (0x09, rm, 0b1010011) => Instruction::float_type(
+            (0x09, rm, 0b1010011) => Instruction::float_arithmetic(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::Mul,
+                FpuArithmeticOp::Mul,
                 FpuWidth::Double,
             ),
-            (0x0c, rm, 0b1010011) => Instruction::float_type(
+            (0x0c, rm, 0b1010011) => Instruction::float_arithmetic(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::Div,
+                FpuArithmeticOp::Div,
                 FpuWidth::Single,
             ),
-            (0x0d, rm, 0b1010011) => Instruction::float_type(
+            (0x0d, rm, 0b1010011) => Instruction::float_arithmetic(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::Div,
+                FpuArithmeticOp::Div,
                 FpuWidth::Double,
             ),
-            (0x2c, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_type(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuOp::Sqrt,
-                FpuWidth::Single,
-            ),
-            (0x2d, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_type(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuOp::Sqrt,
-                FpuWidth::Double,
-            ),
-            (0x10, 0x0, 0b1010011) => Instruction::float_type(
-                instr,
-                RoundingMode::None,
-                FpuOp::SignInjection,
-                FpuWidth::Single,
-            ),
-            (0x11, 0x0, 0b1010011) => Instruction::float_type(
-                instr,
-                RoundingMode::None,
-                FpuOp::SignInjection,
-                FpuWidth::Double,
-            ),
-            (0x10, 0x1, 0b1010011) => Instruction::float_type(
-                instr,
-                RoundingMode::None,
-                FpuOp::NegateSignInjection,
-                FpuWidth::Single,
-            ),
-            (0x11, 0x1, 0b1010011) => Instruction::float_type(
-                instr,
-                RoundingMode::None,
-                FpuOp::NegateSignInjection,
-                FpuWidth::Double,
-            ),
-            (0x10, 0x2, 0b1010011) => Instruction::float_type(
-                instr,
-                RoundingMode::None,
-                FpuOp::XorSignInjection,
-                FpuWidth::Single,
-            ),
-            (0x11, 0x2, 0b1010011) => Instruction::float_type(
-                instr,
-                RoundingMode::None,
-                FpuOp::XorSignInjection,
-                FpuWidth::Double,
-            ),
-            (0x14, 0x0, 0b1010011) => {
-                Instruction::float_type(instr, RoundingMode::None, FpuOp::Min, FpuWidth::Single)
+            (0x2c, rm, 0b1010011) if rs2(instr) == 0 => {
+                Instruction::float_sqrt(instr, RoundingMode::from_bits(rm), FpuWidth::Single)
             }
-            (0x15, 0x0, 0b1010011) => {
-                Instruction::float_type(instr, RoundingMode::None, FpuOp::Min, FpuWidth::Double)
+            (0x2d, rm, 0b1010011) if rs2(instr) == 0 => {
+                Instruction::float_sqrt(instr, RoundingMode::from_bits(rm), FpuWidth::Double)
             }
-            (0x14, 0x1, 0b1010011) => {
-                Instruction::float_type(instr, RoundingMode::None, FpuOp::Max, FpuWidth::Single)
+            (0x10, 0x0, 0b1010011) => Instruction::float_sign_injection(
+                instr,
+                SignInjectionOp::Standard,
+                FpuWidth::Single,
+            ),
+            (0x11, 0x0, 0b1010011) => Instruction::float_sign_injection(
+                instr,
+                SignInjectionOp::Standard,
+                FpuWidth::Double,
+            ),
+            (0x10, 0x1, 0b1010011) => {
+                Instruction::float_sign_injection(instr, SignInjectionOp::Negate, FpuWidth::Single)
             }
-            (0x15, 0x1, 0b1010011) => {
-                Instruction::float_type(instr, RoundingMode::None, FpuOp::Max, FpuWidth::Double)
+            (0x11, 0x1, 0b1010011) => {
+                Instruction::float_sign_injection(instr, SignInjectionOp::Negate, FpuWidth::Double)
             }
-            (0x60, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_type(
+            (0x10, 0x2, 0b1010011) => {
+                Instruction::float_sign_injection(instr, SignInjectionOp::Xor, FpuWidth::Single)
+            }
+            (0x11, 0x2, 0b1010011) => {
+                Instruction::float_sign_injection(instr, SignInjectionOp::Xor, FpuWidth::Double)
+            }
+            (0x14, 0x0, 0b1010011) => Instruction::float_min(instr, FpuWidth::Single),
+            (0x15, 0x0, 0b1010011) => Instruction::float_min(instr, FpuWidth::Double),
+            (0x14, 0x1, 0b1010011) => Instruction::float_max(instr, FpuWidth::Single),
+            (0x15, 0x1, 0b1010011) => Instruction::float_max(instr, FpuWidth::Double),
+            (0x60, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_to_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::ToSignedWord,
+                ToIntOp::Signed,
                 FpuWidth::Single,
             ),
-            (0x61, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_type(
+            (0x61, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_to_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::ToSignedWord,
+                ToIntOp::Signed,
                 FpuWidth::Double,
             ),
-            (0x60, rm, 0b1010011) if rs2(instr) == 1 => Instruction::float_type(
+            (0x60, rm, 0b1010011) if rs2(instr) == 1 => Instruction::float_to_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::ToUnsignedWord,
+                ToIntOp::Unsigned,
                 FpuWidth::Single,
             ),
-            (0x61, rm, 0b1010011) if rs2(instr) == 1 => Instruction::float_type(
+            (0x61, rm, 0b1010011) if rs2(instr) == 1 => Instruction::float_to_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::ToUnsignedWord,
+                ToIntOp::Unsigned,
                 FpuWidth::Double,
             ),
-            (0x78, 0x0, 0b1010011) if rs2(instr) == 0 => Instruction::float_type(
-                instr,
-                RoundingMode::None,
-                FpuOp::MoveIntToFloat,
-                FpuWidth::Single,
-            ),
-            (0x79, 0x0, 0b1010011) if rs2(instr) == 0 => Instruction::float_type(
-                instr,
-                RoundingMode::None,
-                FpuOp::MoveIntToFloat,
-                FpuWidth::Double,
-            ),
-            (0x50, 0x2, 0b1010011) => {
-                Instruction::float_type(instr, RoundingMode::None, FpuOp::Equal, FpuWidth::Single)
+            (0x78, 0x0, 0b1010011) if rs2(instr) == 0 => {
+                Instruction::move_int_to_float(instr, FpuWidth::Single)
             }
-            (0x51, 0x2, 0b1010011) => {
-                Instruction::float_type(instr, RoundingMode::None, FpuOp::Equal, FpuWidth::Double)
+            (0x79, 0x0, 0b1010011) if rs2(instr) == 0 => {
+                Instruction::move_int_to_float(instr, FpuWidth::Double)
             }
-            (0x50, 0x1, 0b1010011) => Instruction::float_type(
-                instr,
-                RoundingMode::None,
-                FpuOp::LessThan,
-                FpuWidth::Single,
-            ),
-            (0x51, 0x1, 0b1010011) => Instruction::float_type(
-                instr,
-                RoundingMode::None,
-                FpuOp::LessThan,
-                FpuWidth::Double,
-            ),
-            (0x50, 0x0, 0b1010011) => Instruction::float_type(
-                instr,
-                RoundingMode::None,
-                FpuOp::LessThanEqual,
-                FpuWidth::Single,
-            ),
-            (0x51, 0x0, 0b1010011) => Instruction::float_type(
-                instr,
-                RoundingMode::None,
-                FpuOp::LessThanEqual,
-                FpuWidth::Double,
-            ),
+            (0x50, 0x2, 0b1010011) => Instruction::float_equal(instr, FpuWidth::Single),
+            (0x51, 0x2, 0b1010011) => Instruction::float_equal(instr, FpuWidth::Double),
+            (0x50, 0x1, 0b1010011) => Instruction::float_less_than(instr, FpuWidth::Single),
+            (0x51, 0x1, 0b1010011) => Instruction::float_less_than(instr, FpuWidth::Double),
+            (0x50, 0x0, 0b1010011) => {
+                Instruction::float_less_than_or_equal(instr, FpuWidth::Single)
+            }
+            (0x51, 0x0, 0b1010011) => {
+                Instruction::float_less_than_or_equal(instr, FpuWidth::Double)
+            }
             (0x70, 0x1, 0b1010011) if rs2(instr) == 0 => {
-                Instruction::float_type(instr, RoundingMode::None, FpuOp::Class, FpuWidth::Single)
+                Instruction::float_class(instr, FpuWidth::Single)
             }
             (0x71, 0x1, 0b1010011) if rs2(instr) == 0 => {
-                Instruction::float_type(instr, RoundingMode::None, FpuOp::Class, FpuWidth::Double)
+                Instruction::float_class(instr, FpuWidth::Double)
             }
-            (0x68, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_type(
+            (0x68, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_from_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FromSignedWord,
+                FromIntOp::Signed,
                 FpuWidth::Single,
             ),
-            (0x69, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_type(
+            (0x69, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_from_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FromSignedWord,
+                FromIntOp::Signed,
                 FpuWidth::Double,
             ),
-            (0x68, rm, 0b1010011) if rs2(instr) == 1 => Instruction::float_type(
+            (0x68, rm, 0b1010011) if rs2(instr) == 1 => Instruction::float_from_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FromUnsignedWord,
+                FromIntOp::Unsigned,
                 FpuWidth::Single,
             ),
-            (0x69, rm, 0b1010011) if rs2(instr) == 1 => Instruction::float_type(
+            (0x69, rm, 0b1010011) if rs2(instr) == 1 => Instruction::float_from_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FromUnsignedWord,
+                FromIntOp::Unsigned,
                 FpuWidth::Double,
             ),
-            (0x70, 0x0, 0b1010011) if rs2(instr) == 0 => Instruction::float_type(
+            (0x70, 0x0, 0b1010011) if rs2(instr) == 0 => {
+                Instruction::move_float_to_int(instr, FpuWidth::Single)
+            }
+            (0x71, 0x0, 0b1010011) if rs2(instr) == 0 => {
+                Instruction::move_float_to_int(instr, FpuWidth::Double)
+            }
+            (0x60, rm, 0b1010011) if rs2(instr) == 0b10 => Instruction::float_to_int(
                 instr,
-                RoundingMode::None,
-                FpuOp::MoveFloatToInt,
+                RoundingMode::from_bits(rm),
+                ToIntOp::SignedDouble,
                 FpuWidth::Single,
             ),
-            (0x71, 0x0, 0b1010011) if rs2(instr) == 0 => Instruction::float_type(
-                instr,
-                RoundingMode::None,
-                FpuOp::MoveFloatToInt,
-                FpuWidth::Double,
-            ),
-            (0x60, rm, 0b1010011) if rs2(instr) == 0b10 => Instruction::float_type(
+            (0x61, rm, 0b1010011) if rs2(instr) == 0b10 => Instruction::float_to_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::ToSignedDoubleWord,
+                ToIntOp::SignedDouble,
+                FpuWidth::Double,
+            ),
+            (0x60, rm, 0b1010011) if rs2(instr) == 0b11 => Instruction::float_to_int(
+                instr,
+                RoundingMode::from_bits(rm),
+                ToIntOp::UnsignedDouble,
                 FpuWidth::Single,
             ),
-            (0x61, rm, 0b1010011) if rs2(instr) == 0b10 => Instruction::float_type(
+            (0x61, rm, 0b1010011) if rs2(instr) == 0b11 => Instruction::float_to_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::ToSignedDoubleWord,
+                ToIntOp::UnsignedDouble,
                 FpuWidth::Double,
             ),
-            (0x60, rm, 0b1010011) if rs2(instr) == 0b11 => Instruction::float_type(
+            (0x68, rm, 0b1010011) if rs2(instr) == 0b10 => Instruction::float_from_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::ToUnsignedDoubleWord,
+                FromIntOp::SignedDouble,
                 FpuWidth::Single,
             ),
-            (0x61, rm, 0b1010011) if rs2(instr) == 0b11 => Instruction::float_type(
+            (0x69, rm, 0b1010011) if rs2(instr) == 0b10 => Instruction::float_from_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::ToUnsignedDoubleWord,
+                FromIntOp::SignedDouble,
                 FpuWidth::Double,
             ),
-            (0x68, rm, 0b1010011) if rs2(instr) == 0b10 => Instruction::float_type(
+            (0x68, rm, 0b1010011) if rs2(instr) == 0b11 => Instruction::float_from_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FromSignedDoubleWord,
+                FromIntOp::UnsignedDouble,
                 FpuWidth::Single,
             ),
-            (0x69, rm, 0b1010011) if rs2(instr) == 0b10 => Instruction::float_type(
+            (0x69, rm, 0b1010011) if rs2(instr) == 0b11 => Instruction::float_from_int(
                 instr,
                 RoundingMode::from_bits(rm),
-                FpuOp::FromSignedDoubleWord,
+                FromIntOp::UnsignedDouble,
                 FpuWidth::Double,
             ),
-            (0x68, rm, 0b1010011) if rs2(instr) == 0b11 => Instruction::float_type(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuOp::FromUnsignedDoubleWord,
-                FpuWidth::Single,
-            ),
-            (0x69, rm, 0b1010011) if rs2(instr) == 0b11 => Instruction::float_type(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuOp::FromUnsignedDoubleWord,
-                FpuWidth::Double,
-            ),
-            (0x20, rm, 0b1010011) if rs2(instr) == 1 => Instruction::float_type(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuOp::ConvertFloat,
-                FpuWidth::Single,
-            ),
-            (0x21, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_type(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuOp::ConvertFloat,
-                FpuWidth::Double,
-            ),
+            (0x20, rm, 0b1010011) if rs2(instr) == 1 => {
+                Instruction::float_to_single(instr, RoundingMode::from_bits(rm))
+            }
+            (0x21, rm, 0b1010011) if rs2(instr) == 0 => {
+                Instruction::float_to_double(instr, RoundingMode::from_bits(rm))
+            }
 
             (f7, f3, op) => unimplemented!("0x{:x} 0x{:x} 0b{:b}", f7, f3, op),
         }
@@ -781,39 +807,176 @@ impl Instruction {
         Self::EBreak
     }
 
-    fn float_type(instruction: u32, rm: RoundingMode, fpu_op: FpuOp, fpu_width: FpuWidth) -> Self {
-        Self::FpuFloatType {
+    fn float_arithmetic(
+        instruction: u32,
+        rm: RoundingMode,
+        op: FpuArithmeticOp,
+        width: FpuWidth,
+    ) -> Self {
+        Self::FpuArithmetic {
             rd: rd(instruction),
             rs1: rs1(instruction),
             rs2: rs2(instruction),
-            rs3: match fpu_op {
-                FpuOp::FusedAdd
-                | FpuOp::FusedSub
-                | FpuOp::FusedNegateSub
-                | FpuOp::FusedNegateAdd => Some(rs3(instruction)),
-                _ => None,
-            },
             rm,
-            fpu_op,
-            fpu_width,
+            op,
+            width,
         }
     }
 
-    fn float_load(instruction: u32, fpu_width: FpuWidth) -> Self {
+    fn float_fused(instruction: u32, rm: RoundingMode, op: FusedOp, width: FpuWidth) -> Self {
+        Self::FpuFused {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            rs2: rs2(instruction),
+            rs3: rs3(instruction),
+            rm,
+            op,
+            width,
+        }
+    }
+
+    fn float_sqrt(instruction: u32, rm: RoundingMode, width: FpuWidth) -> Self {
+        Self::Sqrt {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            rm,
+            width,
+        }
+    }
+
+    fn float_sign_injection(instruction: u32, op: SignInjectionOp, width: FpuWidth) -> Self {
+        Self::SignInjection {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            rs2: rs2(instruction),
+            op,
+            width,
+        }
+    }
+
+    fn float_min(instruction: u32, width: FpuWidth) -> Self {
+        Self::Min {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            rs2: rs2(instruction),
+            width,
+        }
+    }
+
+    fn float_max(instruction: u32, width: FpuWidth) -> Self {
+        Self::Max {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            rs2: rs2(instruction),
+            width,
+        }
+    }
+
+    fn float_to_int(instruction: u32, rm: RoundingMode, op: ToIntOp, width: FpuWidth) -> Self {
+        Self::FloatToInt {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            rm,
+            op,
+            width,
+        }
+    }
+
+    fn float_from_int(instruction: u32, rm: RoundingMode, op: FromIntOp, width: FpuWidth) -> Self {
+        Self::IntToFloat {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            rm,
+            op,
+            width,
+        }
+    }
+
+    fn move_float_to_int(instruction: u32, width: FpuWidth) -> Self {
+        Self::MoveFloatToInt {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            width,
+        }
+    }
+
+    fn move_int_to_float(instruction: u32, width: FpuWidth) -> Self {
+        Self::MoveIntToFloat {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            width,
+        }
+    }
+
+    fn float_equal(instruction: u32, width: FpuWidth) -> Self {
+        Self::FloatCompare {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            rs2: rs2(instruction),
+            op: FpuCompare::Equal,
+            width,
+        }
+    }
+
+    fn float_less_than(instruction: u32, width: FpuWidth) -> Self {
+        Self::FloatCompare {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            rs2: rs2(instruction),
+            op: FpuCompare::LessThan,
+            width,
+        }
+    }
+
+    fn float_less_than_or_equal(instruction: u32, width: FpuWidth) -> Self {
+        Self::FloatCompare {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            rs2: rs2(instruction),
+            op: FpuCompare::LessThanOrEqual,
+            width,
+        }
+    }
+
+    fn float_class(instruction: u32, width: FpuWidth) -> Self {
+        Self::Class {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            width,
+        }
+    }
+
+    fn float_to_single(instruction: u32, rm: RoundingMode) -> Self {
+        Self::DoubleToSingle {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            rm,
+        }
+    }
+
+    fn float_to_double(instruction: u32, rm: RoundingMode) -> Self {
+        Self::SingleToDouble {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            rm,
+        }
+    }
+
+    fn float_load(instruction: u32, width: FpuWidth) -> Self {
         Self::FpuLoad {
             rd: rd(instruction),
             rs1: rs1(instruction),
             imm: i_type_imm(instruction),
-            fpu_width,
+            width,
         }
     }
 
-    fn float_store(instruction: u32, fpu_width: FpuWidth) -> Self {
+    fn float_store(instruction: u32, width: FpuWidth) -> Self {
         Self::FpuStore {
             rs1: rs1(instruction),
             rs2: rs2(instruction),
             imm: s_type_imm(instruction),
-            fpu_width,
+            width,
         }
     }
 }
@@ -1154,14 +1317,14 @@ mod test {
             (0x20033287, FpuWidth::Double),
         ];
 
-        for (raw, fpu_width) in loads {
+        for (raw, width) in loads {
             assert_eq!(
-                Instruction::float_load(raw, fpu_width),
+                Instruction::float_load(raw, width),
                 Instruction::FpuLoad {
                     rd: 5,
                     rs1: 6,
                     imm: 512,
-                    fpu_width,
+                    width,
                 }
             );
         }
@@ -1171,14 +1334,14 @@ mod test {
             (0x20533027, FpuWidth::Double),
         ];
 
-        for (raw, fpu_width) in stores {
+        for (raw, width) in stores {
             assert_eq!(
-                Instruction::float_store(raw, fpu_width),
+                Instruction::float_store(raw, width),
                 Instruction::FpuStore {
                     rs1: 6,
                     rs2: 5,
                     imm: 512,
-                    fpu_width,
+                    width,
                 }
             );
         }
@@ -1188,77 +1351,77 @@ mod test {
     fn test_float_type_r4_fused_instructions() {
         // fmadd.s f1, f2, f3, f4  (rm = RNE = 0b000) -> 0x203100c3
         assert_eq!(
-            Instruction::float_type(
+            Instruction::float_fused(
                 0x2031_00c3,
                 RoundingMode::Near,
-                FpuOp::FusedAdd,
+                FusedOp::Add,
                 FpuWidth::Single
             ),
-            Instruction::FpuFloatType {
+            Instruction::FpuFused {
                 rd: 1,
                 rs1: 2,
                 rs2: 3,
-                rs3: Some(4),
+                rs3: 4,
                 rm: RoundingMode::Near,
-                fpu_op: FpuOp::FusedAdd,
-                fpu_width: FpuWidth::Single,
+                op: FusedOp::Add,
+                width: FpuWidth::Single,
             }
         );
 
         // fmsub.d f10, f11, f12, f13  (rm = RTZ = 0b001) -> 0x6ac59547
         assert_eq!(
-            Instruction::float_type(
+            Instruction::float_fused(
                 0x6ac5_9547,
                 RoundingMode::Zero,
-                FpuOp::FusedSub,
+                FusedOp::Sub,
                 FpuWidth::Double
             ),
-            Instruction::FpuFloatType {
+            Instruction::FpuFused {
                 rd: 10,
                 rs1: 11,
                 rs2: 12,
-                rs3: Some(13),
+                rs3: 13,
                 rm: RoundingMode::Zero,
-                fpu_op: FpuOp::FusedSub,
-                fpu_width: FpuWidth::Double,
+                op: FusedOp::Sub,
+                width: FpuWidth::Double,
             }
         );
 
         // fnmsub.s f5, f6, f7, f8  (rm = DYN = 0b111) -> 0x407372cb
         assert_eq!(
-            Instruction::float_type(
+            Instruction::float_fused(
                 0x4073_72cb,
                 RoundingMode::Dyn,
-                FpuOp::FusedNegateAdd,
+                FusedOp::NegateAdd,
                 FpuWidth::Single
             ),
-            Instruction::FpuFloatType {
+            Instruction::FpuFused {
                 rd: 5,
                 rs1: 6,
                 rs2: 7,
-                rs3: Some(8),
+                rs3: 8,
                 rm: RoundingMode::Dyn,
-                fpu_op: FpuOp::FusedNegateAdd,
-                fpu_width: FpuWidth::Single,
+                op: FusedOp::NegateAdd,
+                width: FpuWidth::Single,
             }
         );
 
         // fnmadd.d f20, f21, f22, f23  (rm = RDN = 0b010) -> 0xbb6aaa4f
         assert_eq!(
-            Instruction::float_type(
+            Instruction::float_fused(
                 0xbb6a_aa4f,
                 RoundingMode::Down,
-                FpuOp::FusedNegateSub,
+                FusedOp::NegateSub,
                 FpuWidth::Double
             ),
-            Instruction::FpuFloatType {
+            Instruction::FpuFused {
                 rd: 20,
                 rs1: 21,
                 rs2: 22,
-                rs3: Some(23),
+                rs3: 23,
                 rm: RoundingMode::Down,
-                fpu_op: FpuOp::FusedNegateSub,
-                fpu_width: FpuWidth::Double,
+                op: FusedOp::NegateSub,
+                width: FpuWidth::Double,
             }
         );
     }
@@ -1267,34 +1430,30 @@ mod test {
     fn float_type_non_fused_has_none_rs3() {
         // fadd.s f3, f4, f5  (rm = RNE = 0b000) -> 0x005201d3
         assert_eq!(
-            Instruction::float_type(
+            Instruction::float_arithmetic(
                 0x0052_01d3,
                 RoundingMode::Near,
-                FpuOp::Add,
+                FpuArithmeticOp::Add,
                 FpuWidth::Single
             ),
-            Instruction::FpuFloatType {
+            Instruction::FpuArithmetic {
                 rd: 3,
                 rs1: 4,
                 rs2: 5,
-                rs3: None,
                 rm: RoundingMode::Near,
-                fpu_op: FpuOp::Add,
-                fpu_width: FpuWidth::Single,
+                op: FpuArithmeticOp::Add,
+                width: FpuWidth::Single,
             }
         );
 
         // fsqrt.d f9, f10  (rm = RUP = 0b011) -> 0x5a0534d3
         assert_eq!(
-            Instruction::float_type(0x5a05_34d3, RoundingMode::Up, FpuOp::Sqrt, FpuWidth::Double),
-            Instruction::FpuFloatType {
+            Instruction::float_sqrt(0x5a05_34d3, RoundingMode::Up, FpuWidth::Double),
+            Instruction::Sqrt {
                 rd: 9,
                 rs1: 10,
-                rs2: 0,
-                rs3: None,
                 rm: RoundingMode::Up,
-                fpu_op: FpuOp::Sqrt,
-                fpu_width: FpuWidth::Double,
+                width: FpuWidth::Double,
             }
         );
     }
@@ -1308,7 +1467,7 @@ mod test {
                 rd: 2,
                 rs1: 10,
                 imm: 16,
-                fpu_width: FpuWidth::Single,
+                width: FpuWidth::Single,
             }
         );
 
@@ -1319,7 +1478,7 @@ mod test {
                 rd: 31,
                 rs1: 1,
                 imm: -64,
-                fpu_width: FpuWidth::Double,
+                width: FpuWidth::Double,
             }
         );
     }
@@ -1333,7 +1492,7 @@ mod test {
                 rs1: 8,
                 rs2: 5,
                 imm: 24,
-                fpu_width: FpuWidth::Single,
+                width: FpuWidth::Single,
             }
         );
 
@@ -1344,7 +1503,7 @@ mod test {
                 rs1: 2,
                 rs2: 14,
                 imm: -128,
-                fpu_width: FpuWidth::Double,
+                width: FpuWidth::Double,
             }
         );
     }

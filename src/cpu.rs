@@ -2,7 +2,7 @@ use crate::{
     data_memory::{AddrError, DataMemory, SignExtend},
     fpu::{Fpu, FpuWidth},
     instruction_memory::{
-        AluOp, AluWidth, Condition, FetchError, FpuOp, Instruction, InstructionLoadError,
+        AluOp, AluWidth, Condition, FetchError, Instruction, InstructionLoadError,
         InstructionMemory,
     },
     register_file::RegisterFile,
@@ -706,83 +706,182 @@ impl Cpu {
                 rd,
                 rs1,
                 imm,
-                fpu_width,
+                width,
             } => {
                 let base = self.register_file.read(rs1);
                 let addr = base.wrapping_add(imm.cast_unsigned());
                 let data = self
                     .data_memory
-                    .read(addr, fpu_width.into(), SignExtend::Zero)?;
+                    .read(addr, width.into(), SignExtend::Zero)?;
 
-                self.fpu.write(rd, data, fpu_width);
+                self.fpu.write(rd, data, width);
             }
             Instruction::FpuStore {
                 rs1,
                 rs2,
                 imm,
-                fpu_width,
+                width,
             } => {
                 let base = self.register_file.read(rs1);
                 let value = self.fpu.read_raw(rs2);
                 let addr = base.wrapping_add(imm.cast_unsigned());
 
-                self.data_memory.write(addr, value, fpu_width.into())?;
+                self.data_memory.write(addr, value, width.into())?;
             }
-            Instruction::FpuFloatType {
+            Instruction::FpuArithmetic {
+                rd,
+                rs1,
+                rs2,
+                rm,
+                op,
+                width,
+            } => {
+                let lhs = self.fpu.read(rs1, width);
+                let rhs = self.fpu.read(rs2, width);
+
+                let result = self.fpu.arithmetic(lhs, rhs, rm, op, width);
+
+                self.fpu.write(rd, result, width);
+            }
+            Instruction::FpuFused {
                 rd,
                 rs1,
                 rs2,
                 rs3,
                 rm,
-                fpu_op,
-                fpu_width,
-            } => match fpu_op {
-                FpuOp::FromSignedWord
-                | FpuOp::FromUnsignedWord
-                | FpuOp::FromSignedDoubleWord
-                | FpuOp::FromUnsignedDoubleWord
-                | FpuOp::MoveIntToFloat => {
-                    let lhs = self.register_file.read(rs1);
-                    let result = self.fpu.fpu(lhs, 0, None, rm, fpu_op, fpu_width);
-                    self.fpu.write(rd, result, fpu_width);
-                }
-                FpuOp::ToSignedWord
-                | FpuOp::ToUnsignedWord
-                | FpuOp::ToSignedDoubleWord
-                | FpuOp::ToUnsignedDoubleWord
-                | FpuOp::Class => {
-                    let lhs = self.fpu.read(rs1, fpu_width);
-                    let result = self.fpu.fpu(lhs, 0, None, rm, fpu_op, fpu_width);
-                    self.register_file.write(rd, result);
-                }
-                FpuOp::MoveFloatToInt => {
-                    let lhs = self.fpu.read_raw(rs1);
-                    let result = self.fpu.fpu(lhs, 0, None, rm, fpu_op, fpu_width);
-                    self.register_file.write(rd, result);
-                }
-                FpuOp::Equal | FpuOp::LessThan | FpuOp::LessThanEqual => {
-                    let lhs = self.fpu.read(rs1, fpu_width);
-                    let rhs = self.fpu.read(rs2, fpu_width);
-                    let result = self.fpu.fpu(lhs, rhs, None, rm, fpu_op, fpu_width);
-                    self.register_file.write(rd, result);
-                }
-                FpuOp::ConvertFloat => {
-                    let src_width = match fpu_width {
-                        FpuWidth::Single => FpuWidth::Double,
-                        FpuWidth::Double => FpuWidth::Single,
-                    };
-                    let lhs = self.fpu.read(rs1, src_width);
-                    let result = self.fpu.fpu(lhs, 0, None, rm, fpu_op, fpu_width);
-                    self.fpu.write(rd, result, fpu_width);
-                }
-                _ => {
-                    let lhs = self.fpu.read(rs1, fpu_width);
-                    let rhs = self.fpu.read(rs2, fpu_width);
-                    let fuse = rs3.map(|r| self.fpu.read(r, fpu_width));
-                    let result = self.fpu.fpu(lhs, rhs, fuse, rm, fpu_op, fpu_width);
-                    self.fpu.write(rd, result, fpu_width);
-                }
-            },
+                op,
+                width,
+            } => {
+                let a = self.fpu.read(rs1, width);
+                let b = self.fpu.read(rs2, width);
+                let c = self.fpu.read(rs3, width);
+
+                let result = self.fpu.fused(a, b, c, rm, op, width);
+
+                self.fpu.write(rd, result, width);
+            }
+            Instruction::Sqrt { rd, rs1, rm, width } => {
+                let operand = self.fpu.read(rs1, width);
+
+                let result = self.fpu.sqrt(operand, rm, width);
+
+                self.fpu.write(rd, result, width);
+            }
+            Instruction::Min {
+                rd,
+                rs1,
+                rs2,
+                width,
+            } => {
+                let lhs = self.fpu.read(rs1, width);
+                let rhs = self.fpu.read(rs2, width);
+
+                let result = self.fpu.min(lhs, rhs, width);
+
+                self.fpu.write(rd, result, width);
+            }
+            Instruction::Max {
+                rd,
+                rs1,
+                rs2,
+                width,
+            } => {
+                let lhs = self.fpu.read(rs1, width);
+                let rhs = self.fpu.read(rs2, width);
+
+                let result = self.fpu.max(lhs, rhs, width);
+
+                self.fpu.write(rd, result, width);
+            }
+            Instruction::SignInjection {
+                rd,
+                rs1,
+                rs2,
+                op,
+                width,
+            } => {
+                let lhs = self.fpu.read_raw(rs1);
+                let rhs = self.fpu.read_raw(rs2);
+
+                let result = self.fpu.sign_injection(lhs, rhs, op, width);
+
+                self.fpu.write(rd, result, width);
+            }
+            Instruction::IntToFloat {
+                rd,
+                rs1,
+                rm,
+                op,
+                width,
+            } => {
+                let operand = self.register_file.read(rs1);
+
+                let result = self.fpu.float_from_int(operand, rm, op, width);
+
+                self.fpu.write(rd, result, width);
+            }
+            Instruction::FloatToInt {
+                rd,
+                rs1,
+                rm,
+                op,
+                width,
+            } => {
+                let operand = self.fpu.read(rs1, width);
+
+                let result = self.fpu.float_to_int(operand, rm, op, width);
+
+                self.register_file.write(rd, result);
+            }
+            Instruction::MoveFloatToInt { rd, rs1, width } => {
+                let operand = self.fpu.read_raw(rs1);
+
+                let result = self.fpu.move_float_to_int(operand, width);
+
+                self.register_file.write(rd, result);
+            }
+            Instruction::MoveIntToFloat { rd, rs1, width } => {
+                let operand = self.register_file.read(rs1);
+
+                let result = self.fpu.move_int_to_float(operand, width);
+
+                self.fpu.write(rd, result, width);
+            }
+            Instruction::DoubleToSingle { rd, rs1, rm } => {
+                let operand = self.fpu.read(rs1, FpuWidth::Double);
+
+                let result = self.fpu.double_to_single(operand, rm);
+
+                self.fpu.write(rd, result, FpuWidth::Single);
+            }
+            Instruction::SingleToDouble { rd, rs1, rm } => {
+                let operand = self.fpu.read(rs1, FpuWidth::Single);
+
+                let result = self.fpu.single_to_double(operand, rm);
+
+                self.fpu.write(rd, result, FpuWidth::Double);
+            }
+            Instruction::FloatCompare {
+                rd,
+                rs1,
+                rs2,
+                op,
+                width,
+            } => {
+                let lhs = self.fpu.read(rs1, width);
+                let rhs = self.fpu.read(rs2, width);
+
+                let result = self.fpu.compare(lhs, rhs, op, width);
+
+                self.register_file.write(rd, result);
+            }
+            Instruction::Class { rd, rs1, width } => {
+                let operand = self.fpu.read(rs1, width);
+
+                let result = self.fpu.class(operand, width);
+
+                self.register_file.write(rd, result);
+            }
         }
 
         self.pc = next_pc;
