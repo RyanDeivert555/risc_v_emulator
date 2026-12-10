@@ -275,101 +275,121 @@ impl Cpu {
         }
 
         // https://en.wikipedia.org/wiki/Executable_and_Linkable_Format
+        // ELF64 headers are at least 64 bytes
         if elf.len() < 64 {
-            Err(CpuCreationError::InvalidElf)
-        } else {
-            // ELF magic header
-            validate_bytes(elf, 0..4, &[0x7f, 0x45, 0x4c, 0x46])?;
-            // 64-bit elf
-            validate_byte(elf, 4, 2)?;
-            // little endian
-            validate_byte(elf, 5, 1)?;
-            // executable
-            validate_bytes(elf, 0x10..0x12, &0x02u16.to_le_bytes())?;
-            // RISC-V arch
-            validate_bytes(elf, 0x12..0x14, &0xf3u16.to_le_bytes())?;
-            // we know it is a valid 64-bit ELF executable now, treat it as such
-            let pc = u64::from_le_bytes(elf[0x18..0x20].try_into().unwrap());
-            let program_header_offset =
-                u64::from_le_bytes(elf[0x20..0x28].try_into().unwrap()) as usize;
-            let program_header_size =
-                u16::from_le_bytes(elf[0x36..0x38].try_into().unwrap()) as usize;
-            let program_header_count =
-                u16::from_le_bytes(elf[0x38..0x3a].try_into().unwrap()) as usize;
+            return Err(CpuCreationError::InvalidElf);
+        }
 
-            let mut data_memory = DataMemory::new(ram_size);
-            let mut code: Vec<u8> = Vec::new();
-            let mut code_virtual_address = 0;
+        // ELF magic header
+        validate_bytes(elf, 0..4, &[0x7f, 0x45, 0x4c, 0x46])?;
+        // 64-bit elf
+        validate_byte(elf, 4, 2)?;
+        // little endian
+        validate_byte(elf, 5, 1)?;
+        // executable
+        validate_bytes(elf, 0x10..0x12, &0x02u16.to_le_bytes())?;
+        // RISC-V arch
+        validate_bytes(elf, 0x12..0x14, &0xf3u16.to_le_bytes())?;
+        // we know it is a valid 64-bit ELF executable now, treat it as such
+        let pc = u64::from_le_bytes(elf[0x18..0x20].try_into().unwrap());
+        let program_header_offset =
+            u64::from_le_bytes(elf[0x20..0x28].try_into().unwrap()) as usize;
+        let program_header_size = u16::from_le_bytes(elf[0x36..0x38].try_into().unwrap()) as usize;
+        let program_header_count = u16::from_le_bytes(elf[0x38..0x3a].try_into().unwrap()) as usize;
 
-            if program_header_size < 56 {
+        // TODO: check e_flags, C extension sets it
+
+        let mut data_memory = DataMemory::new(ram_size);
+        let mut code: &[u8] = &[];
+        let mut code_virtual_address = 0;
+
+        if program_header_size < 56 {
+            return Err(CpuCreationError::InvalidElf);
+        }
+
+        // TODO: account for multiple executable segments, IM needs multiple code segments
+        let mut valid_pc = false;
+
+        for i in 0..program_header_count {
+            let header_start = program_header_offset
+                .checked_add(i * program_header_size)
+                .ok_or(CpuCreationError::InvalidElf)?;
+            let header_end = header_start
+                .checked_add(56)
+                .ok_or(CpuCreationError::InvalidElf)?;
+            let program_header = elf
+                .get(header_start..header_end)
+                .ok_or(CpuCreationError::InvalidElf)?;
+
+            // Valid program header, treat it as such
+            let ty = u32::from_le_bytes(program_header[0..4].try_into().unwrap());
+            // Skip non-loadable segments
+            if ty != 1 {
+                continue;
+            }
+
+            let flags = u32::from_le_bytes(program_header[0x04..0x08].try_into().unwrap());
+            let segment_start =
+                u64::from_le_bytes(program_header[0x08..0x10].try_into().unwrap()) as usize;
+            let virtual_address =
+                u64::from_le_bytes(program_header[0x10..0x18].try_into().unwrap());
+            let segment_size =
+                u64::from_le_bytes(program_header[0x20..0x28].try_into().unwrap()) as usize;
+            let memory_size =
+                u64::from_le_bytes(program_header[0x28..0x30].try_into().unwrap()) as usize;
+
+            if segment_size > memory_size {
                 return Err(CpuCreationError::InvalidElf);
             }
 
-            for i in 0..program_header_count {
-                let offset = program_header_offset
-                    .checked_add(i * program_header_size)
-                    .ok_or(CpuCreationError::InvalidElf)?;
-                let program_header = elf
-                    .get(offset..offset + 56)
-                    .ok_or(CpuCreationError::InvalidElf)?;
+            let segment_end = segment_start
+                .checked_add(segment_size)
+                .ok_or(CpuCreationError::InvalidElf)?;
+            let segment_data = elf
+                .get(segment_start..segment_end)
+                .ok_or(CpuCreationError::InvalidElf)?;
 
-                let ty = u32::from_le_bytes(program_header[0..4].try_into().unwrap());
-                // Skip non-loadable segments
-                if ty != 1 {
-                    continue;
+            // load code
+            if flags & 0x1 != 0 {
+                if !virtual_address.is_multiple_of(4) {
+                    return Err(CpuCreationError::InvalidElf);
                 }
-
-                let flags = u32::from_le_bytes(program_header[0x04..0x08].try_into().unwrap());
-                let program_offset =
-                    u64::from_le_bytes(program_header[0x08..0x10].try_into().unwrap()) as usize;
-                let virutal_address =
-                    u64::from_le_bytes(program_header[0x10..0x18].try_into().unwrap());
-                let segment_size =
-                    u64::from_le_bytes(program_header[0x20..0x28].try_into().unwrap()) as usize;
-                let memory_size =
-                    u64::from_le_bytes(program_header[0x28..0x30].try_into().unwrap()) as usize;
-
-                if segment_size > memory_size {
+                if !pc.is_multiple_of(4) {
                     return Err(CpuCreationError::InvalidElf);
                 }
 
-                let end_offset = program_offset
-                    .checked_add(segment_size)
-                    .ok_or(CpuCreationError::InvalidElf)?;
-                let segment_data = elf
-                    .get(program_offset..end_offset)
-                    .ok_or(CpuCreationError::InvalidElf)?;
-
-                if flags & 0x1 != 0 {
-                    code_virtual_address = virutal_address;
-                    code = segment_data.to_vec();
-                    // Pad trailing unaligned .rodata bytes so InstructionMemory::from_bytes succeeds
-                    let rem = code.len() % 4;
-                    if rem != 0 {
-                        code.resize(code.len() + (4 - rem), 0);
-                    }
+                if virtual_address <= pc
+                    && pc < virtual_address.saturating_add(segment_data.len() as _)
+                {
+                    valid_pc = true;
                 }
 
-                if memory_size > 0 {
-                    let dest = data_memory
-                        .bytes_mut(virutal_address, memory_size)
-                        .map_err(|_| CpuCreationError::OutOfRam {
-                            current: ram_size,
-                            required: virutal_address + memory_size as u64,
-                        })?;
-                    dest[..segment_size].copy_from_slice(segment_data);
-                    dest[segment_size..].fill(0);
-                }
+                code_virtual_address = virtual_address;
+                // Truncate unaligned bytes
+                let aligned_len = segment_data.len() & !3;
+                code = &segment_data[..aligned_len];
             }
 
-            if code.is_empty() {
-                return Err(CpuCreationError::InvalidElf);
+            if memory_size > 0 {
+                let dest = data_memory
+                    .bytes_mut(virtual_address, memory_size)
+                    .map_err(|_| CpuCreationError::OutOfRam {
+                        current: ram_size,
+                        required: virtual_address.saturating_add(memory_size as _),
+                    })?;
+                dest[..segment_size].copy_from_slice(segment_data);
+                dest[segment_size..].fill(0);
             }
-
-            let instruction_memory = InstructionMemory::from_bytes(&code, code_virtual_address)?;
-
-            Self::build(instruction_memory, pc, data_memory, ram_size)
         }
+
+        // We need an executable segment loaded at this point
+        if code.is_empty() || !valid_pc {
+            return Err(CpuCreationError::InvalidElf);
+        }
+
+        let instruction_memory = InstructionMemory::from_bytes(code, code_virtual_address)?;
+
+        Self::build(instruction_memory, pc, data_memory, ram_size)
     }
 
     fn read_csr(&self, csr: u16) -> Option<u64> {
@@ -400,6 +420,7 @@ impl Cpu {
                     raw.as_mut_ptr().cast::<libc::c_ulong>()
                 };
 
+                #[allow(clippy::undocumented_unsafe_blocks)]
                 let result = unsafe { libc::syscall(libc::SYS_io_setup, n, ctx) };
                 self.register_file.write(RegisterFile::A0, result as _);
 
@@ -408,6 +429,7 @@ impl Cpu {
             1 => {
                 let ctx = self.register_file.read(RegisterFile::A0) as libc::c_ulong;
 
+                #[allow(clippy::undocumented_unsafe_blocks)]
                 let result = unsafe { libc::syscall(libc::SYS_io_destroy, ctx) };
                 self.register_file.write(RegisterFile::A0, result as _);
 
@@ -425,6 +447,7 @@ impl Cpu {
                 let flags = self.register_file.read(RegisterFile::A2) as libc::c_int;
                 let mode = self.register_file.read(RegisterFile::A3) as libc::c_int;
 
+                #[allow(clippy::undocumented_unsafe_blocks)]
                 let fd = unsafe { libc::openat(dir_fd, filename.as_ptr(), flags, mode) };
                 self.register_file.write(RegisterFile::A0, fd as _);
 
@@ -433,6 +456,7 @@ impl Cpu {
             57 => {
                 let fd = self.register_file.read(RegisterFile::A0) as libc::c_int;
 
+                #[allow(clippy::undocumented_unsafe_blocks)]
                 let result = unsafe { libc::close(fd) };
                 self.register_file.write(RegisterFile::A0, result as _);
 
@@ -447,6 +471,7 @@ impl Cpu {
                 };
                 let flags = self.register_file.read(RegisterFile::A1) as libc::c_int;
 
+                #[allow(clippy::undocumented_unsafe_blocks)]
                 let result = unsafe { libc::pipe2(pipes, flags) };
                 self.register_file.write(RegisterFile::A0, result as _);
 
@@ -457,6 +482,7 @@ impl Cpu {
                 let offset = self.register_file.read(RegisterFile::A1) as libc::off_t;
                 let whence = self.register_file.read(RegisterFile::A2) as libc::c_int;
 
+                #[allow(clippy::undocumented_unsafe_blocks)]
                 let result = unsafe { libc::lseek(fd, offset, whence) };
                 self.register_file.write(RegisterFile::A0, result as _);
 
@@ -472,6 +498,7 @@ impl Cpu {
                     (memory.as_mut_ptr().cast(), memory.len())
                 };
 
+                #[allow(clippy::undocumented_unsafe_blocks)]
                 let result = unsafe { libc::read(fd, buffer, len) };
                 self.register_file.write(RegisterFile::A0, result as _);
 
@@ -487,6 +514,7 @@ impl Cpu {
                     (memory.as_ptr().cast(), memory.len())
                 };
 
+                #[allow(clippy::undocumented_unsafe_blocks)]
                 let result = unsafe { libc::write(fd, buffer, len) };
                 self.register_file.write(RegisterFile::A0, result as _);
 
@@ -498,6 +526,7 @@ impl Cpu {
                 Ok(ExecutionResult::Exit(status_code))
             }
             172 => {
+                #[allow(clippy::undocumented_unsafe_blocks)]
                 let result = unsafe { libc::getpid() };
                 self.register_file.write(RegisterFile::A0, result as _);
 
@@ -508,6 +537,7 @@ impl Cpu {
                 let ty = self.register_file.read(RegisterFile::A1) as libc::c_int;
                 let protocol = self.register_file.read(RegisterFile::A2) as libc::c_int;
 
+                #[allow(clippy::undocumented_unsafe_blocks)]
                 let result = unsafe { libc::socket(domain, ty, protocol) };
                 self.register_file.write(RegisterFile::A0, result as _);
 
@@ -523,6 +553,7 @@ impl Cpu {
                 };
                 let addrlen = self.register_file.read(RegisterFile::A2) as libc::socklen_t;
 
+                #[allow(clippy::undocumented_unsafe_blocks)]
                 let result = unsafe { libc::bind(sockfd, sockaddr, addrlen) };
                 self.register_file.write(RegisterFile::A0, result as _);
 
@@ -532,6 +563,7 @@ impl Cpu {
                 let sockfd = self.register_file.read(RegisterFile::A0) as libc::c_int;
                 let backlog = self.register_file.read(RegisterFile::A1) as libc::c_int;
 
+                #[allow(clippy::undocumented_unsafe_blocks)]
                 let result = unsafe { libc::listen(sockfd, backlog) };
                 self.register_file.write(RegisterFile::A0, result as _);
 
@@ -543,15 +575,20 @@ impl Cpu {
                 let len_ptr = self.register_file.read(RegisterFile::A2);
 
                 let result = if addr_ptr == 0 {
-                    unsafe { libc::accept(sockfd, std::ptr::null_mut(), std::ptr::null_mut()) }
+                    #[allow(clippy::undocumented_unsafe_blocks)]
+                    unsafe {
+                        libc::accept(sockfd, std::ptr::null_mut(), std::ptr::null_mut())
+                    }
                 } else {
                     let len_bytes = self
                         .data_memory
                         .bytes(len_ptr, std::mem::size_of::<libc::socklen_t>())?;
                     let mut len = libc::socklen_t::from_le_bytes(len_bytes.try_into().unwrap());
 
+                    // SAFETY: libc::sockaddr has a valid zeroed pattern
                     let mut addr: libc::sockaddr = unsafe { std::mem::zeroed() };
 
+                    #[allow(clippy::undocumented_unsafe_blocks)]
                     let result = unsafe { libc::accept(sockfd, &mut addr, &mut len) };
 
                     if result >= 0 {
@@ -559,6 +596,8 @@ impl Cpu {
                             let ptr = &raw const addr;
                             let ptr = ptr.cast();
 
+                            // SAFETY: ptr is properly aligned, non-null, and `len` is the length of
+                            // the slice of data
                             unsafe { std::slice::from_raw_parts(ptr, len as _) }
                         };
 
@@ -587,6 +626,7 @@ impl Cpu {
                 };
                 let addrlen = self.register_file.read(RegisterFile::A2) as libc::socklen_t;
 
+                #[allow(clippy::undocumented_unsafe_blocks)]
                 let result = unsafe { libc::connect(sockfd, sockaddr, addrlen) };
                 self.register_file.write(RegisterFile::A0, result as _);
 
@@ -605,12 +645,12 @@ impl Cpu {
                 rd,
                 rs1,
                 rs2,
-                alu_op,
-                alu_width,
+                op,
+                width,
             } => {
                 let lhs = self.register_file.read(rs1);
                 let rhs = self.register_file.read(rs2);
-                let result = alu(lhs, rhs, alu_op, alu_width);
+                let result = alu(lhs, rhs, op, width);
 
                 self.register_file.write(rd, result);
             }
@@ -618,11 +658,11 @@ impl Cpu {
                 rd,
                 rs1,
                 imm,
-                alu_op,
-                alu_width,
+                op,
+                width,
             } => {
                 let lhs = self.register_file.read(rs1);
-                let result = alu(lhs, imm.cast_unsigned(), alu_op, alu_width);
+                let result = alu(lhs, imm.cast_unsigned(), op, width);
 
                 self.register_file.write(rd, result);
             }

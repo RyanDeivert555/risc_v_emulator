@@ -36,6 +36,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             Ok(())
         }
-        ExecutionResult::Continue => unreachable!(),
+        ExecutionResult::Continue => unreachable!("cpu should not end on a continuation point"),
     }
 }

@@ -7,3 +7,6 @@ edition = "2024"
 ieee-apsqrt = "0.1.1"
 libc = "0.2.191"
 rustc_apfloat = "0.2.3"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"

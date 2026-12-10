@@ -65,6 +65,7 @@ impl DataMemory {
         let ptr = self.ram.as_ptr().cast();
         let len = self.ram.len() * std::mem::size_of::<u64>();
 
+        // SAFETY: ptr is properly aligned, non-null, and has the correct length
         unsafe { std::slice::from_raw_parts(ptr, len) }
     }
 
@@ -72,6 +73,7 @@ impl DataMemory {
         let ptr = self.ram.as_mut_ptr().cast();
         let len = self.ram.len() * std::mem::size_of::<u64>();
 
+        // SAFETY: ptr is properly aligned, non-null, mutable, and has the correct length
         unsafe { std::slice::from_raw_parts_mut(ptr, len) }
     }
 

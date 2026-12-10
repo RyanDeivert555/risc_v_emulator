@@ -93,15 +93,15 @@ pub enum Instruction {
         rd: u8,
         rs1: u8,
         rs2: u8,
-        alu_op: AluOp,
-        alu_width: AluWidth,
+        op: AluOp,
+        width: AluWidth,
     },
     AluIType {
         rd: u8,
         rs1: u8,
         imm: i64,
-        alu_op: AluOp,
-        alu_width: AluWidth,
+        op: AluOp,
+        width: AluWidth,
     },
     Load {
         rd: u8,
@@ -718,23 +718,23 @@ impl Instruction {
         Self::new(u32::from_le_bytes(bytes))
     }
 
-    fn r_type(instruction: u32, alu_op: AluOp, alu_width: AluWidth) -> Self {
+    fn r_type(instruction: u32, op: AluOp, width: AluWidth) -> Self {
         Self::AluRType {
             rd: rd(instruction),
             rs1: rs1(instruction),
             rs2: rs2(instruction),
-            alu_op,
-            alu_width,
+            op,
+            width,
         }
     }
 
-    fn i_type(instruction: u32, alu_op: AluOp, alu_width: AluWidth) -> Self {
+    fn i_type(instruction: u32, op: AluOp, width: AluWidth) -> Self {
         Self::AluIType {
             rd: rd(instruction),
             rs1: rs1(instruction),
             imm: i_type_imm(instruction),
-            alu_op,
-            alu_width,
+            op,
+            width,
         }
     }
 
@@ -1006,10 +1006,11 @@ impl InstructionMemory {
 
     pub fn from_bytes(bytes: &[u8], base_address: u64) -> Result<Self, InstructionLoadError> {
         let (instructions, leftover) = bytes.as_chunks::<4>();
+
         if leftover.is_empty() {
             let instructions = instructions
                 .iter()
-                .map(|b| u32::from_le_bytes(*b))
+                .map(|&b| u32::from_le_bytes(b))
                 .collect();
 
             Ok(Self {
@@ -1064,15 +1065,15 @@ mod test {
             (0x407352bb, AluOp::Sra, AluWidth::Word),
         ];
 
-        for (raw, alu_op, alu_width) in cases {
+        for (raw, op, width) in cases {
             assert_eq!(
                 Instruction::new(raw),
                 Instruction::AluRType {
                     rd: 5,
                     rs1: 6,
                     rs2: 7,
-                    alu_op,
-                    alu_width,
+                    op,
+                    width,
                 }
             );
         }
@@ -1087,8 +1088,8 @@ mod test {
                 rd: 1,
                 rs1: 2,
                 imm: -2048,
-                alu_op: AluOp::Add,
-                alu_width: AluWidth::DoubleWord,
+                op: AluOp::Add,
+                width: AluWidth::DoubleWord,
             }
         );
 
@@ -1099,8 +1100,8 @@ mod test {
                 rd: 1,
                 rs1: 2,
                 imm: 63,
-                alu_op: AluOp::Sll,
-                alu_width: AluWidth::DoubleWord,
+                op: AluOp::Sll,
+                width: AluWidth::DoubleWord,
             }
         );
         assert_eq!(
@@ -1109,8 +1110,8 @@ mod test {
                 rd: 1,
                 rs1: 2,
                 imm: 63,
-                alu_op: AluOp::Srl,
-                alu_width: AluWidth::DoubleWord,
+                op: AluOp::Srl,
+                width: AluWidth::DoubleWord,
             }
         );
         assert_eq!(
@@ -1119,8 +1120,8 @@ mod test {
                 rd: 1,
                 rs1: 2,
                 imm: 0x43f, // upper bits encode SRA; ALU masks shamt
-                alu_op: AluOp::Sra,
-                alu_width: AluWidth::DoubleWord,
+                op: AluOp::Sra,
+                width: AluWidth::DoubleWord,
             }
         );
 
@@ -1131,8 +1132,8 @@ mod test {
                 rd: 1,
                 rs1: 2,
                 imm: 31,
-                alu_op: AluOp::Sll,
-                alu_width: AluWidth::Word,
+                op: AluOp::Sll,
+                width: AluWidth::Word,
             }
         );
         assert_eq!(
@@ -1141,8 +1142,8 @@ mod test {
                 rd: 1,
                 rs1: 2,
                 imm: 31,
-                alu_op: AluOp::Srl,
-                alu_width: AluWidth::Word,
+                op: AluOp::Srl,
+                width: AluWidth::Word,
             }
         );
         assert_eq!(
@@ -1151,8 +1152,8 @@ mod test {
                 rd: 1,
                 rs1: 2,
                 imm: 0x41f,
-                alu_op: AluOp::Sra,
-                alu_width: AluWidth::Word,
+                op: AluOp::Sra,
+                width: AluWidth::Word,
             }
         );
     }
@@ -1296,15 +1297,15 @@ mod test {
             (0x023170bb, AluOp::RemU, AluWidth::Word),
         ];
 
-        for (raw, alu_op, alu_width) in cases {
+        for (raw, op, width) in cases {
             assert_eq!(
-                Instruction::r_type(raw, alu_op, alu_width),
+                Instruction::r_type(raw, op, width),
                 Instruction::AluRType {
                     rd: 1,
                     rs1: 2,
                     rs2: 3,
-                    alu_op,
-                    alu_width,
+                    op,
+                    width,
                 }
             )
         }
