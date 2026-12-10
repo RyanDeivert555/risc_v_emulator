@@ -10,7 +10,6 @@
 - [ ] C
 - [ ] Zicsr
 
-
-Can emulate statically linked, freestanding flat or ELF binaries (external linking will be implemented in the future)
+Can emulate statically linked, freestanding flat or ELF binaries (dynamic linking will be implemented in the far future, way out of scope right now)
 
 Usage: `cargo run -- <bin>`
