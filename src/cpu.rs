@@ -1,9 +1,9 @@
 use crate::{
     data_memory::{AddrError, DataMemory, SignExtend},
-    fpu::{Fpu, FpuWidth},
+    fpu::{FloatSize, Fpu},
     instruction_memory::{
-        AluOp, AluWidth, Condition, FetchError, Instruction, InstructionLoadError,
-        InstructionMemory,
+        AluOp, Condition, FetchError, Instruction, InstructionLoadError, InstructionMemory,
+        WordSize,
     },
     register_file::RegisterFile,
 };
@@ -97,15 +97,15 @@ impl From<InstructionLoadError> for CpuCreationError {
     }
 }
 
-fn alu(lhs: u64, rhs: u64, op: AluOp, width: AluWidth) -> u64 {
+fn alu(lhs: u64, rhs: u64, op: AluOp, width: WordSize) -> u64 {
     use AluOp as Op;
 
     match (op, width) {
-        (Op::Add, AluWidth::DoubleWord) => lhs.wrapping_add(rhs),
-        (Op::Add, AluWidth::Word) => lhs.wrapping_add(rhs) as i32 as i64 as u64,
-        (Op::Sub, AluWidth::DoubleWord) => lhs.wrapping_sub(rhs),
-        (Op::Sub, AluWidth::Word) => lhs.wrapping_sub(rhs) as i32 as i64 as u64,
-        (Op::Mul, AluWidth::DoubleWord) => lhs.wrapping_mul(rhs),
+        (Op::Add, WordSize::Double) => lhs.wrapping_add(rhs),
+        (Op::Add, WordSize::Single) => lhs.wrapping_add(rhs) as i32 as i64 as u64,
+        (Op::Sub, WordSize::Double) => lhs.wrapping_sub(rhs),
+        (Op::Sub, WordSize::Single) => lhs.wrapping_sub(rhs) as i32 as i64 as u64,
+        (Op::Mul, WordSize::Double) => lhs.wrapping_mul(rhs),
         (Op::MulHigh, _) => {
             ((lhs.cast_signed() as i128).wrapping_mul(rhs.cast_signed() as i128) >> 64) as u64
         }
@@ -113,7 +113,7 @@ fn alu(lhs: u64, rhs: u64, op: AluOp, width: AluWidth) -> u64 {
             ((lhs.cast_signed() as i128).wrapping_mul(rhs as u128 as i128) >> 64) as u64
         }
         (Op::MulHighU, _) => ((lhs as u128).wrapping_mul(rhs as u128) >> 64) as u64,
-        (Op::Div, AluWidth::DoubleWord) => {
+        (Op::Div, WordSize::Double) => {
             if rhs == 0 {
                 u64::MAX
             } else {
@@ -122,8 +122,8 @@ fn alu(lhs: u64, rhs: u64, op: AluOp, width: AluWidth) -> u64 {
                     .cast_unsigned()
             }
         }
-        (Op::DivU, AluWidth::DoubleWord) => lhs.checked_div(rhs).unwrap_or(u64::MAX),
-        (Op::Rem, AluWidth::DoubleWord) => {
+        (Op::DivU, WordSize::Double) => lhs.checked_div(rhs).unwrap_or(u64::MAX),
+        (Op::Rem, WordSize::Double) => {
             if rhs == 0 {
                 lhs
             } else {
@@ -132,9 +132,9 @@ fn alu(lhs: u64, rhs: u64, op: AluOp, width: AluWidth) -> u64 {
                     .cast_unsigned()
             }
         }
-        (Op::RemU, AluWidth::DoubleWord) => lhs.checked_rem(rhs).unwrap_or(lhs),
-        (Op::Mul, AluWidth::Word) => (lhs as u32).wrapping_mul(rhs as _) as i32 as i64 as u64,
-        (Op::Div, AluWidth::Word) => {
+        (Op::RemU, WordSize::Double) => lhs.checked_rem(rhs).unwrap_or(lhs),
+        (Op::Mul, WordSize::Single) => (lhs as u32).wrapping_mul(rhs as _) as i32 as i64 as u64,
+        (Op::Div, WordSize::Single) => {
             let rhs = rhs as i32;
 
             if rhs == 0 {
@@ -143,7 +143,7 @@ fn alu(lhs: u64, rhs: u64, op: AluOp, width: AluWidth) -> u64 {
                 (lhs as i32).wrapping_div(rhs) as i64 as u64
             }
         }
-        (Op::DivU, AluWidth::Word) => {
+        (Op::DivU, WordSize::Single) => {
             let rhs = rhs as u32;
 
             if rhs == 0 {
@@ -152,7 +152,7 @@ fn alu(lhs: u64, rhs: u64, op: AluOp, width: AluWidth) -> u64 {
                 (lhs as u32).wrapping_div(rhs) as i32 as i64 as u64
             }
         }
-        (Op::Rem, AluWidth::Word) => {
+        (Op::Rem, WordSize::Single) => {
             let lhs = lhs as i32;
             let rhs = rhs as i32;
 
@@ -162,7 +162,7 @@ fn alu(lhs: u64, rhs: u64, op: AluOp, width: AluWidth) -> u64 {
                 lhs.wrapping_rem(rhs) as i64 as u64
             }
         }
-        (Op::RemU, AluWidth::Word) => {
+        (Op::RemU, WordSize::Single) => {
             let lhs = lhs as u32;
             let rhs = rhs as u32;
 
@@ -175,12 +175,12 @@ fn alu(lhs: u64, rhs: u64, op: AluOp, width: AluWidth) -> u64 {
         (Op::Xor, _) => lhs ^ rhs,
         (Op::Or, _) => lhs | rhs,
         (Op::And, _) => lhs & rhs,
-        (Op::Sll, AluWidth::DoubleWord) => lhs.wrapping_shl(rhs as _),
-        (Op::Sll, AluWidth::Word) => (lhs as u32).wrapping_shl(rhs as _) as i32 as i64 as u64,
-        (Op::Srl, AluWidth::DoubleWord) => lhs.wrapping_shr(rhs as _),
-        (Op::Srl, AluWidth::Word) => (lhs as u32).wrapping_shr(rhs as _) as i32 as i64 as u64,
-        (Op::Sra, AluWidth::DoubleWord) => lhs.cast_signed().wrapping_shr(rhs as _).cast_unsigned(),
-        (Op::Sra, AluWidth::Word) => (lhs as i32).wrapping_shr(rhs as _) as i64 as u64,
+        (Op::Sll, WordSize::Double) => lhs.wrapping_shl(rhs as _),
+        (Op::Sll, WordSize::Single) => (lhs as u32).wrapping_shl(rhs as _) as i32 as i64 as u64,
+        (Op::Srl, WordSize::Double) => lhs.wrapping_shr(rhs as _),
+        (Op::Srl, WordSize::Single) => (lhs as u32).wrapping_shr(rhs as _) as i32 as i64 as u64,
+        (Op::Sra, WordSize::Double) => lhs.cast_signed().wrapping_shr(rhs as _).cast_unsigned(),
+        (Op::Sra, WordSize::Single) => (lhs as i32).wrapping_shr(rhs as _) as i64 as u64,
         (Op::Slt, _) => u64::from(lhs.cast_signed() < rhs.cast_signed()),
         (Op::Sltu, _) => u64::from(lhs < rhs),
     }
@@ -888,18 +888,18 @@ impl Cpu {
                 self.fpu.write(rd, result, width);
             }
             Instruction::DoubleToSingle { rd, rs1, rm } => {
-                let operand = self.fpu.read(rs1, FpuWidth::Double);
+                let operand = self.fpu.read(rs1, FloatSize::Double);
 
                 let result = self.fpu.double_to_single(operand, rm);
 
-                self.fpu.write(rd, result, FpuWidth::Single);
+                self.fpu.write(rd, result, FloatSize::Single);
             }
             Instruction::SingleToDouble { rd, rs1, rm } => {
-                let operand = self.fpu.read(rs1, FpuWidth::Single);
+                let operand = self.fpu.read(rs1, FloatSize::Single);
 
                 let result = self.fpu.single_to_double(operand, rm);
 
-                self.fpu.write(rd, result, FpuWidth::Double);
+                self.fpu.write(rd, result, FloatSize::Double);
             }
             Instruction::FloatCompare {
                 rd,
@@ -922,6 +922,14 @@ impl Cpu {
 
                 self.register_file.write(rd, result);
             }
+            Instruction::AtomicLoad { rd, rs1, aq, rl } => todo!(),
+            Instruction::AtomicStore {
+                rd,
+                rs1,
+                rs2,
+                aq,
+                rl,
+            } => todo!(),
         }
 
         self.pc = next_pc;

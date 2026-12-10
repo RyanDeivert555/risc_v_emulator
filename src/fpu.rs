@@ -54,16 +54,16 @@ impl RoundingMode {
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum FpuWidth {
+pub enum FloatSize {
     Single,
     Double,
 }
 
-impl From<FpuWidth> for DataSize {
-    fn from(value: FpuWidth) -> Self {
+impl From<FloatSize> for DataSize {
+    fn from(value: FloatSize) -> Self {
         match value {
-            FpuWidth::Single => DataSize::Word,
-            FpuWidth::Double => DataSize::DoubleWord,
+            FloatSize::Single => DataSize::Word,
+            FloatSize::Double => DataSize::DoubleWord,
         }
     }
 }
@@ -194,17 +194,17 @@ impl Fpu {
         self.registers[reg as usize] = value.to_bits();
     }
 
-    pub fn read(&self, reg: u8, size: FpuWidth) -> u64 {
+    pub fn read(&self, reg: u8, size: FloatSize) -> u64 {
         match size {
-            FpuWidth::Single => self.read_single(reg).to_bits() as _,
-            FpuWidth::Double => self.read_double(reg).to_bits(),
+            FloatSize::Single => self.read_single(reg).to_bits() as _,
+            FloatSize::Double => self.read_double(reg).to_bits(),
         }
     }
 
-    pub fn write(&mut self, reg: u8, value: u64, size: FpuWidth) {
+    pub fn write(&mut self, reg: u8, value: u64, size: FloatSize) {
         match size {
-            FpuWidth::Single => self.write_single(reg, f32::from_bits(value as _)),
-            FpuWidth::Double => self.write_double(reg, f64::from_bits(value)),
+            FloatSize::Single => self.write_single(reg, f32::from_bits(value as _)),
+            FloatSize::Double => self.write_double(reg, f64::from_bits(value)),
         }
     }
 
@@ -278,14 +278,14 @@ impl Fpu {
         c: u64,
         rm: RoundingMode,
         op: FusedOp,
-        width: FpuWidth,
+        width: FloatSize,
     ) -> u64 {
         use FusedOp as Op;
 
         let rm = self.resolve_rounding(rm).to_ulp();
 
         match (op, width) {
-            (Op::Add, FpuWidth::Single) => {
+            (Op::Add, FloatSize::Single) => {
                 let a = Single::from_bits(a as _);
                 let b = Single::from_bits(b as _);
                 let c = Single::from_bits(c as _);
@@ -295,7 +295,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::Add, FpuWidth::Double) => {
+            (Op::Add, FloatSize::Double) => {
                 let a = Double::from_bits(a as _);
                 let b = Double::from_bits(b as _);
                 let c = Double::from_bits(c as _);
@@ -305,7 +305,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::Sub, FpuWidth::Single) => {
+            (Op::Sub, FloatSize::Single) => {
                 let a = Single::from_bits(a as _);
                 let b = Single::from_bits(b as _);
                 let c = Single::from_bits(c as _);
@@ -315,7 +315,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::Sub, FpuWidth::Double) => {
+            (Op::Sub, FloatSize::Double) => {
                 let a = Double::from_bits(a as _);
                 let b = Double::from_bits(b as _);
                 let c = Double::from_bits(c as _);
@@ -325,7 +325,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::NegateSub, FpuWidth::Single) => {
+            (Op::NegateSub, FloatSize::Single) => {
                 let a = Single::from_bits(a as _);
                 let b = Single::from_bits(b as _);
                 let c = Single::from_bits(c as _);
@@ -335,7 +335,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::NegateSub, FpuWidth::Double) => {
+            (Op::NegateSub, FloatSize::Double) => {
                 let a = Double::from_bits(a as _);
                 let b = Double::from_bits(b as _);
                 let c = Double::from_bits(c as _);
@@ -345,7 +345,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::NegateAdd, FpuWidth::Single) => {
+            (Op::NegateAdd, FloatSize::Single) => {
                 let a = Single::from_bits(a as _);
                 let b = Single::from_bits(b as _);
                 let c = Single::from_bits(c as _);
@@ -355,7 +355,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::NegateAdd, FpuWidth::Double) => {
+            (Op::NegateAdd, FloatSize::Double) => {
                 let a = Double::from_bits(a as _);
                 let b = Double::from_bits(b as _);
                 let c = Double::from_bits(c as _);
@@ -374,14 +374,14 @@ impl Fpu {
         rhs: u64,
         rm: RoundingMode,
         op: FpuArithmeticOp,
-        width: FpuWidth,
+        width: FloatSize,
     ) -> u64 {
         use FpuArithmeticOp as Op;
 
         let rm = self.resolve_rounding(rm).to_ulp();
 
         match (op, width) {
-            (Op::Add, FpuWidth::Single) => {
+            (Op::Add, FloatSize::Single) => {
                 let lhs = Single::from_bits(lhs as _);
                 let rhs = Single::from_bits(rhs as _);
 
@@ -390,7 +390,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::Add, FpuWidth::Double) => {
+            (Op::Add, FloatSize::Double) => {
                 let lhs = Double::from_bits(lhs as _);
                 let rhs = Double::from_bits(rhs as _);
 
@@ -399,7 +399,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::Sub, FpuWidth::Single) => {
+            (Op::Sub, FloatSize::Single) => {
                 let lhs = Single::from_bits(lhs as _);
                 let rhs = Single::from_bits(rhs as _);
 
@@ -408,7 +408,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::Sub, FpuWidth::Double) => {
+            (Op::Sub, FloatSize::Double) => {
                 let lhs = Double::from_bits(lhs as _);
                 let rhs = Double::from_bits(rhs as _);
 
@@ -417,7 +417,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::Mul, FpuWidth::Single) => {
+            (Op::Mul, FloatSize::Single) => {
                 let lhs = Single::from_bits(lhs as _);
                 let rhs = Single::from_bits(rhs as _);
 
@@ -426,7 +426,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::Mul, FpuWidth::Double) => {
+            (Op::Mul, FloatSize::Double) => {
                 let lhs = Double::from_bits(lhs as _);
                 let rhs = Double::from_bits(rhs as _);
 
@@ -435,7 +435,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::Div, FpuWidth::Single) => {
+            (Op::Div, FloatSize::Single) => {
                 let lhs = Single::from_bits(lhs as _);
                 let rhs = Single::from_bits(rhs as _);
 
@@ -444,7 +444,7 @@ impl Fpu {
 
                 value.to_bits() as _
             }
-            (Op::Div, FpuWidth::Double) => {
+            (Op::Div, FloatSize::Double) => {
                 let lhs = Double::from_bits(lhs as _);
                 let rhs = Double::from_bits(rhs as _);
 
@@ -456,18 +456,18 @@ impl Fpu {
         }
     }
 
-    pub fn sqrt(&mut self, operand: u64, rm: RoundingMode, width: FpuWidth) -> u64 {
+    pub fn sqrt(&mut self, operand: u64, rm: RoundingMode, width: FloatSize) -> u64 {
         let rm = self.resolve_rounding(rm).to_ulp();
 
         match width {
-            FpuWidth::Single => {
+            FloatSize::Single => {
                 let (StatusAnd { status, value }, _) =
                     ieee_apsqrt::sqrt_accurate(operand as u32, rm);
                 self.accumulate_flags(status);
 
                 value as _
             }
-            FpuWidth::Double => {
+            FloatSize::Double => {
                 let (StatusAnd { status, value }, _) = ieee_apsqrt::sqrt_accurate(operand, rm);
                 self.accumulate_flags(status);
 
@@ -476,41 +476,41 @@ impl Fpu {
         }
     }
 
-    pub fn sign_injection(&self, lhs: u64, rhs: u64, op: SignInjectionOp, width: FpuWidth) -> u64 {
+    pub fn sign_injection(&self, lhs: u64, rhs: u64, op: SignInjectionOp, width: FloatSize) -> u64 {
         use SignInjectionOp as Op;
 
         match (op, width) {
-            (Op::Standard, FpuWidth::Single) => {
+            (Op::Standard, FloatSize::Single) => {
                 let lhs = lhs & 0x7fff_ffff;
                 let rhs = rhs & 0x8000_0000;
 
                 lhs | rhs
             }
-            (Op::Standard, FpuWidth::Double) => {
+            (Op::Standard, FloatSize::Double) => {
                 let lhs = lhs & 0x7fff_ffff_ffff_ffff;
                 let rhs = rhs & 0x8000_0000_0000_0000;
 
                 lhs | rhs
             }
-            (Op::Negate, FpuWidth::Single) => {
+            (Op::Negate, FloatSize::Single) => {
                 let lhs = lhs & 0x7fff_ffff;
                 let rhs = !rhs & 0x8000_0000;
 
                 lhs | rhs
             }
-            (Op::Negate, FpuWidth::Double) => {
+            (Op::Negate, FloatSize::Double) => {
                 let lhs = lhs & 0x7fff_ffff_ffff_ffff;
                 let rhs = !rhs & 0x8000_0000_0000_0000;
 
                 lhs | rhs
             }
-            (Op::Xor, FpuWidth::Single) => {
+            (Op::Xor, FloatSize::Single) => {
                 let sign = lhs & 0x7fff_ffff;
                 let rest = (lhs ^ rhs) & 0x8000_0000;
 
                 sign | rest
             }
-            (Op::Xor, FpuWidth::Double) => {
+            (Op::Xor, FloatSize::Double) => {
                 let sign = lhs & 0x7fff_ffff_ffff_ffff;
                 let rest = (lhs ^ rhs) & 0x8000_0000_0000_0000;
 
@@ -519,15 +519,15 @@ impl Fpu {
         }
     }
 
-    pub fn min(&mut self, lhs: u64, rhs: u64, width: FpuWidth) -> u64 {
+    pub fn min(&mut self, lhs: u64, rhs: u64, width: FloatSize) -> u64 {
         match width {
-            FpuWidth::Single => {
+            FloatSize::Single => {
                 let (value, status) = fpu_min::<Single>(lhs, rhs);
                 self.accumulate_flags(status);
 
                 value.to_bits() as _
             }
-            FpuWidth::Double => {
+            FloatSize::Double => {
                 let (value, status) = fpu_min::<Double>(lhs, rhs);
                 self.accumulate_flags(status);
 
@@ -536,15 +536,15 @@ impl Fpu {
         }
     }
 
-    pub fn max(&mut self, lhs: u64, rhs: u64, width: FpuWidth) -> u64 {
+    pub fn max(&mut self, lhs: u64, rhs: u64, width: FloatSize) -> u64 {
         match width {
-            FpuWidth::Single => {
+            FloatSize::Single => {
                 let (value, status) = fpu_max::<Single>(lhs, rhs);
                 self.accumulate_flags(status);
 
                 value.to_bits() as _
             }
-            FpuWidth::Double => {
+            FloatSize::Double => {
                 let (value, status) = fpu_max::<Double>(lhs, rhs);
                 self.accumulate_flags(status);
 
@@ -580,56 +580,56 @@ impl Fpu {
         operand: u64,
         rm: RoundingMode,
         op: FromIntOp,
-        width: FpuWidth,
+        width: FloatSize,
     ) -> u64 {
         use FromIntOp as Op;
 
         let rm = self.resolve_rounding(rm).to_ulp();
 
         match (op, width) {
-            (Op::Signed, FpuWidth::Single) => {
+            (Op::Signed, FloatSize::Single) => {
                 let StatusAnd { status, value } = Single::from_i128_r(operand as i32 as _, rm);
                 self.accumulate_flags(status);
 
                 value.to_bits() as _
             }
-            (Op::Signed, FpuWidth::Double) => {
+            (Op::Signed, FloatSize::Double) => {
                 let StatusAnd { status, value } = Double::from_i128_r(operand as i32 as _, rm);
                 self.accumulate_flags(status);
 
                 value.to_bits() as _
             }
-            (Op::Unsigned, FpuWidth::Single) => {
+            (Op::Unsigned, FloatSize::Single) => {
                 let StatusAnd { status, value } = Single::from_u128_r(operand as u32 as _, rm);
                 self.accumulate_flags(status);
 
                 value.to_bits() as _
             }
-            (Op::Unsigned, FpuWidth::Double) => {
+            (Op::Unsigned, FloatSize::Double) => {
                 let StatusAnd { status, value } = Double::from_u128_r(operand as u32 as _, rm);
                 self.accumulate_flags(status);
 
                 value.to_bits() as _
             }
-            (Op::SignedDouble, FpuWidth::Single) => {
+            (Op::SignedDouble, FloatSize::Single) => {
                 let StatusAnd { status, value } = Single::from_i128_r(operand as i64 as _, rm);
                 self.accumulate_flags(status);
 
                 value.to_bits() as _
             }
-            (Op::SignedDouble, FpuWidth::Double) => {
+            (Op::SignedDouble, FloatSize::Double) => {
                 let StatusAnd { status, value } = Double::from_i128_r(operand as i64 as _, rm);
                 self.accumulate_flags(status);
 
                 value.to_bits() as _
             }
-            (Op::UnsignedDouble, FpuWidth::Single) => {
+            (Op::UnsignedDouble, FloatSize::Single) => {
                 let StatusAnd { status, value } = Single::from_u128_r(operand as _, rm);
                 self.accumulate_flags(status);
 
                 value.to_bits() as _
             }
-            (Op::UnsignedDouble, FpuWidth::Double) => {
+            (Op::UnsignedDouble, FloatSize::Double) => {
                 let StatusAnd { status, value } = Double::from_i128_r(operand as _, rm);
                 self.accumulate_flags(status);
 
@@ -643,14 +643,14 @@ impl Fpu {
         operand: u64,
         rm: RoundingMode,
         op: ToIntOp,
-        width: FpuWidth,
+        width: FloatSize,
     ) -> u64 {
         use ToIntOp as Op;
 
         let rm = self.resolve_rounding(rm).to_ulp();
 
         match (op, width) {
-            (Op::Signed, FpuWidth::Single) => {
+            (Op::Signed, FloatSize::Single) => {
                 let operand = Single::from_bits(operand as _);
 
                 if operand.is_nan() {
@@ -664,7 +664,7 @@ impl Fpu {
                     value as u32 as i32 as i64 as _
                 }
             }
-            (Op::Signed, FpuWidth::Double) => {
+            (Op::Signed, FloatSize::Double) => {
                 let operand = Double::from_bits(operand as _);
 
                 if operand.is_nan() {
@@ -678,7 +678,7 @@ impl Fpu {
                     value as u32 as i32 as i64 as _
                 }
             }
-            (Op::Unsigned, FpuWidth::Single) => {
+            (Op::Unsigned, FloatSize::Single) => {
                 let operand = Single::from_bits(operand as _);
 
                 if operand.is_nan() {
@@ -692,7 +692,7 @@ impl Fpu {
                     value as u32 as i32 as i64 as _
                 }
             }
-            (Op::Unsigned, FpuWidth::Double) => {
+            (Op::Unsigned, FloatSize::Double) => {
                 let operand = Double::from_bits(operand as _);
 
                 if operand.is_nan() {
@@ -706,7 +706,7 @@ impl Fpu {
                     value as u32 as i32 as i64 as _
                 }
             }
-            (Op::SignedDouble, FpuWidth::Single) => {
+            (Op::SignedDouble, FloatSize::Single) => {
                 let operand = Single::from_bits(operand as _);
 
                 if operand.is_nan() {
@@ -720,7 +720,7 @@ impl Fpu {
                     value as i64 as _
                 }
             }
-            (Op::SignedDouble, FpuWidth::Double) => {
+            (Op::SignedDouble, FloatSize::Double) => {
                 let operand = Double::from_bits(operand as _);
 
                 if operand.is_nan() {
@@ -734,7 +734,7 @@ impl Fpu {
                     value as i64 as _
                 }
             }
-            (Op::UnsignedDouble, FpuWidth::Single) => {
+            (Op::UnsignedDouble, FloatSize::Single) => {
                 let operand = Single::from_bits(operand as _);
 
                 if operand.is_nan() {
@@ -748,7 +748,7 @@ impl Fpu {
                     value as _
                 }
             }
-            (Op::UnsignedDouble, FpuWidth::Double) => {
+            (Op::UnsignedDouble, FloatSize::Double) => {
                 let operand = Double::from_bits(operand as _);
 
                 if operand.is_nan() {
@@ -765,11 +765,11 @@ impl Fpu {
         }
     }
 
-    pub fn compare(&mut self, lhs: u64, rhs: u64, op: FpuCompare, width: FpuWidth) -> u64 {
+    pub fn compare(&mut self, lhs: u64, rhs: u64, op: FpuCompare, width: FloatSize) -> u64 {
         use FpuCompare as Op;
 
         match (op, width) {
-            (Op::Equal, FpuWidth::Single) => {
+            (Op::Equal, FloatSize::Single) => {
                 let lhs = Single::from_bits(lhs as _);
                 let rhs = Single::from_bits(rhs as _);
 
@@ -786,7 +786,7 @@ impl Fpu {
                     }
                 }
             }
-            (Op::Equal, FpuWidth::Double) => {
+            (Op::Equal, FloatSize::Double) => {
                 let lhs = Double::from_bits(lhs as _);
                 let rhs = Double::from_bits(rhs as _);
 
@@ -803,7 +803,7 @@ impl Fpu {
                     }
                 }
             }
-            (Op::LessThan, FpuWidth::Single) => {
+            (Op::LessThan, FloatSize::Single) => {
                 let lhs = Single::from_bits(lhs as _);
                 let rhs = Single::from_bits(rhs as _);
 
@@ -818,7 +818,7 @@ impl Fpu {
                     }
                 }
             }
-            (Op::LessThan, FpuWidth::Double) => {
+            (Op::LessThan, FloatSize::Double) => {
                 let lhs = Double::from_bits(lhs as _);
                 let rhs = Double::from_bits(rhs as _);
 
@@ -833,7 +833,7 @@ impl Fpu {
                     }
                 }
             }
-            (Op::LessThanOrEqual, FpuWidth::Single) => {
+            (Op::LessThanOrEqual, FloatSize::Single) => {
                 let lhs = Single::from_bits(lhs as _);
                 let rhs = Single::from_bits(rhs as _);
 
@@ -848,7 +848,7 @@ impl Fpu {
                     }
                 }
             }
-            (Op::LessThanOrEqual, FpuWidth::Double) => {
+            (Op::LessThanOrEqual, FloatSize::Double) => {
                 let lhs = Double::from_bits(lhs as _);
                 let rhs = Double::from_bits(rhs as _);
 
@@ -866,24 +866,24 @@ impl Fpu {
         }
     }
 
-    pub fn move_float_to_int(&self, operand: u64, width: FpuWidth) -> u64 {
+    pub fn move_float_to_int(&self, operand: u64, width: FloatSize) -> u64 {
         match width {
-            FpuWidth::Single => operand as u32 as i32 as i64 as _,
-            FpuWidth::Double => operand,
+            FloatSize::Single => operand as u32 as i32 as i64 as _,
+            FloatSize::Double => operand,
         }
     }
 
-    pub fn move_int_to_float(&self, operand: u64, width: FpuWidth) -> u64 {
+    pub fn move_int_to_float(&self, operand: u64, width: FloatSize) -> u64 {
         match width {
-            FpuWidth::Single => 0xffff_ffff_0000_0000 | (operand & 0xffff_ffff),
-            FpuWidth::Double => operand,
+            FloatSize::Single => 0xffff_ffff_0000_0000 | (operand & 0xffff_ffff),
+            FloatSize::Double => operand,
         }
     }
 
-    pub fn class(&self, operand: u64, width: FpuWidth) -> u64 {
+    pub fn class(&self, operand: u64, width: FloatSize) -> u64 {
         match width {
-            FpuWidth::Single => fpu_class::<Single>(operand),
-            FpuWidth::Double => fpu_class::<Double>(operand),
+            FloatSize::Single => fpu_class::<Single>(operand),
+            FloatSize::Double => fpu_class::<Double>(operand),
         }
     }
 }
@@ -910,13 +910,13 @@ mod test {
 
         // Writing a single-precision float NaN-boxes the upper 32 bits
         let one_bits = 1.0f32.to_bits() as u64;
-        fpu.write(1, one_bits, FpuWidth::Single);
+        fpu.write(1, one_bits, FloatSize::Single);
         assert_eq!(fpu.read_raw(1), 0xffff_ffff_3f80_0000);
-        assert_eq!(fpu.read(1, FpuWidth::Single), one_bits);
+        assert_eq!(fpu.read(1, FloatSize::Single), one_bits);
 
         // Improperly boxed upper bits must unbox to canonical qNaN (0x7fc0_0000)
         fpu.write_raw(2, 0x0000_0000_3f80_0000);
-        assert_eq!(fpu.read(2, FpuWidth::Single), 0x7fc0_0000);
+        assert_eq!(fpu.read(2, FloatSize::Single), 0x7fc0_0000);
 
         // read_raw bypasses unboxing (used by FSW and FMV.X.W)
         assert_eq!(fpu.read_raw(2), 0x0000_0000_3f80_0000);
@@ -953,7 +953,7 @@ mod test {
             2.0f64.to_bits(),
             RoundingMode::Near,
             FpuArithmeticOp::Add,
-            FpuWidth::Double,
+            FloatSize::Double,
         );
         assert_eq!(f64::from_bits(res), 3.0);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(0));
@@ -964,7 +964,7 @@ mod test {
             0.0f32.to_bits() as u64,
             RoundingMode::Near,
             FpuArithmeticOp::Div,
-            FpuWidth::Single,
+            FloatSize::Single,
         );
         assert_eq!(f32::from_bits(res as u32), f32::INFINITY);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(DZ));
@@ -976,7 +976,7 @@ mod test {
             0.0f64.to_bits(),
             RoundingMode::Near,
             FpuArithmeticOp::Div,
-            FpuWidth::Double,
+            FloatSize::Double,
         );
         assert_eq!(res, 0x7ff8_0000_0000_0000);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(NV));
@@ -988,7 +988,7 @@ mod test {
             3.0f32.to_bits() as u64,
             RoundingMode::Near,
             FpuArithmeticOp::Div,
-            FpuWidth::Single,
+            FloatSize::Single,
         );
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(NX));
     }
@@ -1001,11 +1001,11 @@ mod test {
         let c = 5.0f64.to_bits();
 
         // FMADD: (a * b) + c = 11.0
-        let res = fpu.fused(a, b, c, RoundingMode::Near, FusedOp::Add, FpuWidth::Double);
+        let res = fpu.fused(a, b, c, RoundingMode::Near, FusedOp::Add, FloatSize::Double);
         assert_eq!(f64::from_bits(res), 11.0);
 
         // FMSUB: (a * b) - c = 1.0
-        let res = fpu.fused(a, b, c, RoundingMode::Near, FusedOp::Sub, FpuWidth::Double);
+        let res = fpu.fused(a, b, c, RoundingMode::Near, FusedOp::Sub, FloatSize::Double);
         assert_eq!(f64::from_bits(res), 1.0);
 
         // FNMSUB: -(a * b) + c = -1.0 (FusedNegateAdd)
@@ -1015,7 +1015,7 @@ mod test {
             c,
             RoundingMode::Near,
             FusedOp::NegateAdd,
-            FpuWidth::Double,
+            FloatSize::Double,
         );
         assert_eq!(f64::from_bits(res), -1.0);
 
@@ -1026,7 +1026,7 @@ mod test {
             c,
             RoundingMode::Near,
             FusedOp::NegateSub,
-            FpuWidth::Double,
+            FloatSize::Double,
         );
         assert_eq!(f64::from_bits(res), -11.0);
     }
@@ -1036,7 +1036,7 @@ mod test {
         let mut fpu = Fpu::new();
 
         // sqrt(9.0) = 3.0 (exact)
-        let res = fpu.sqrt(9.0f64.to_bits(), RoundingMode::Near, FpuWidth::Double);
+        let res = fpu.sqrt(9.0f64.to_bits(), RoundingMode::Near, FloatSize::Double);
         assert_eq!(f64::from_bits(res), 3.0);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(0));
 
@@ -1044,7 +1044,7 @@ mod test {
         let res = fpu.sqrt(
             (-0.0f32).to_bits() as u64,
             RoundingMode::Near,
-            FpuWidth::Single,
+            FloatSize::Single,
         );
         assert_eq!(res as u32, (-0.0f32).to_bits());
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(0));
@@ -1053,7 +1053,7 @@ mod test {
         let res = fpu.sqrt(
             (-1.0f32).to_bits() as u64,
             RoundingMode::Near,
-            FpuWidth::Single,
+            FloatSize::Single,
         );
         assert_eq!(res as u32, 0x7fc0_0000);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(NV));
@@ -1066,15 +1066,15 @@ mod test {
         let neg = (-2.0f32).to_bits() as u64;
 
         // FSGNJ.S: magnitude of pos, sign of neg -> -4.5
-        let res = fpu.sign_injection(pos, neg, SignInjectionOp::Standard, FpuWidth::Single);
+        let res = fpu.sign_injection(pos, neg, SignInjectionOp::Standard, FloatSize::Single);
         assert_eq!(f32::from_bits(res as u32), -4.5);
 
         // FSGNJN.S: magnitude of pos, negated sign of neg -> +4.5
-        let res = fpu.sign_injection(pos, neg, SignInjectionOp::Negate, FpuWidth::Single);
+        let res = fpu.sign_injection(pos, neg, SignInjectionOp::Negate, FloatSize::Single);
         assert_eq!(f32::from_bits(res as u32), 4.5);
 
         // FSGNJX.S: sign = sign(neg) ^ sign(neg) = + -> +2.0
-        let res = fpu.sign_injection(neg, neg, SignInjectionOp::Xor, FpuWidth::Single);
+        let res = fpu.sign_injection(neg, neg, SignInjectionOp::Xor, FloatSize::Single);
         assert_eq!(f32::from_bits(res as u32), 2.0);
     }
 
@@ -1087,21 +1087,21 @@ mod test {
         let snan = 0x7ff0_0000_0000_0001u64;
 
         // FMIN(-0.0, +0.0) = -0.0
-        let res = fpu.min(neg_zero, pos_zero, FpuWidth::Double);
+        let res = fpu.min(neg_zero, pos_zero, FloatSize::Double);
         assert_eq!(res, neg_zero);
 
         // FMAX(-0.0, +0.0) = +0.0
-        let res = fpu.max(neg_zero, pos_zero, FpuWidth::Double);
+        let res = fpu.max(neg_zero, pos_zero, FloatSize::Double);
         assert_eq!(res, pos_zero);
 
         // FMIN(2.0, qNaN) = 2.0 (no NV flag)
         let two = 2.0f64.to_bits();
-        let res = fpu.min(two, qnan, FpuWidth::Double);
+        let res = fpu.min(two, qnan, FloatSize::Double);
         assert_eq!(res, two);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(0));
 
         // FMIN(2.0, sNaN) = 2.0 (sets NV flag)
-        let res = fpu.min(two, snan, FpuWidth::Double);
+        let res = fpu.min(two, snan, FloatSize::Double);
         assert_eq!(res, two);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(NV));
     }
@@ -1114,18 +1114,18 @@ mod test {
         let snan = 0x7f80_0001u64;
 
         // FEQ with qNaN -> 0, NO NV flag
-        let res = fpu.compare(one, qnan, FpuCompare::Equal, FpuWidth::Single);
+        let res = fpu.compare(one, qnan, FpuCompare::Equal, FloatSize::Single);
         assert_eq!(res, 0);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(0));
 
         // FEQ with sNaN -> 0, SETS NV flag
-        let res = fpu.compare(one, snan, FpuCompare::Equal, FpuWidth::Single);
+        let res = fpu.compare(one, snan, FpuCompare::Equal, FloatSize::Single);
         assert_eq!(res, 0);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(NV));
         clear_flags(&mut fpu);
 
         // FLT with qNaN -> 0, SETS NV flag
-        let res = fpu.compare(one, qnan, FpuCompare::LessThan, FpuWidth::Single);
+        let res = fpu.compare(one, qnan, FpuCompare::LessThan, FloatSize::Single);
         assert_eq!(res, 0);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(NV));
         clear_flags(&mut fpu);
@@ -1135,7 +1135,7 @@ mod test {
             (-0.0f32).to_bits() as u64,
             0.0f32.to_bits() as u64,
             FpuCompare::LessThanOrEqual,
-            FpuWidth::Single,
+            FloatSize::Single,
         );
         assert_eq!(res, 1);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(0));
@@ -1158,7 +1158,7 @@ mod test {
             3_000_000_000.0f64.to_bits(),
             RoundingMode::Zero,
             ToIntOp::Unsigned,
-            FpuWidth::Double,
+            FloatSize::Double,
         );
         assert_eq!(res, 0xffff_ffff_b2d0_5e00);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(0));
@@ -1168,7 +1168,7 @@ mod test {
             0x7fc0_0000,
             RoundingMode::Zero,
             ToIntOp::Signed,
-            FpuWidth::Single,
+            FloatSize::Single,
         );
         assert_eq!(res, 0x0000_0000_7fff_ffff);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(NV));
@@ -1179,7 +1179,7 @@ mod test {
             0x7ff8_0000_0000_0000,
             RoundingMode::Zero,
             ToIntOp::SignedDouble,
-            FpuWidth::Double,
+            FloatSize::Double,
         );
         assert_eq!(res, i64::MAX as u64);
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(NV));
@@ -1191,11 +1191,11 @@ mod test {
 
         // FMV.X.W sign-extends bit 31 and ignores upper 32 bits
         let neg_one_f32 = (-1.0f32).to_bits() as u64; // 0xbf80_0000 (bit 31 = 1)
-        let res = fpu.move_float_to_int(neg_one_f32, FpuWidth::Single);
+        let res = fpu.move_float_to_int(neg_one_f32, FloatSize::Single);
         assert_eq!(res, 0xffff_ffff_bf80_0000);
 
         // FMV.W.X NaN-boxes lower 32 bits
-        let res = fpu.move_int_to_float(0x1234_5678_3f80_0000, FpuWidth::Single);
+        let res = fpu.move_int_to_float(0x1234_5678_3f80_0000, FloatSize::Single);
         assert_eq!(res, 0xffff_ffff_3f80_0000);
     }
 
@@ -1217,7 +1217,7 @@ mod test {
         ];
 
         for (bits, expected) in cases {
-            let res = fpu.class(bits as u64, FpuWidth::Single);
+            let res = fpu.class(bits as u64, FloatSize::Single);
             assert_eq!(res, expected, "failed for bits 0x{bits:08x}");
         }
         assert_eq!(fpu.read_csr(FFLAGS_CSR), Some(0));
