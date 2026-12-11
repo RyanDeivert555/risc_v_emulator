@@ -105,12 +105,16 @@ fn fpu_fused<F: Float>(a: u64, b: u64, c: u64, rm: Round, op: FusedOp) -> (u64, 
     let b = F::from_bits(b as _);
     let c = F::from_bits(c as _);
 
-    let StatusAnd { status, value } = match op {
+    let StatusAnd { mut status, value } = match op {
         FusedOp::Add => a.mul_add_r(b, c, rm),
         FusedOp::Sub => a.mul_add_r(b, -c, rm),
         FusedOp::NegateSub => (-a).mul_add_r(b, c, rm),
         FusedOp::NegateAdd => (-a).mul_add_r(b, -c, rm),
     };
+
+    if (a.is_infinite() && b.is_zero()) || (a.is_zero() && b.is_infinite()) {
+        status |= Status::INVALID_OP;
+    }
 
     (canonical_bits(value), status)
 }
