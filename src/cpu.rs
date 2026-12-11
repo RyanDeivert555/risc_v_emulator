@@ -383,6 +383,16 @@ impl Cpu {
             }
 
             if memory_size > 0 {
+                let end_addr = virtual_address
+                    .checked_add(memory_size as u64)
+                    .ok_or(CpuCreationError::InvalidElf)?;
+                if end_addr > ram_size {
+                    return Err(CpuCreationError::OutOfRam {
+                        current: ram_size,
+                        required: end_addr,
+                    });
+                }
+
                 data_memory
                     .write_bytes(virtual_address, segment_data)
                     .map_err(|_| CpuCreationError::OutOfRam {
