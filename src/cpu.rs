@@ -557,10 +557,10 @@ impl Cpu {
             }
             Instruction::Fence => std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst),
             Instruction::ECall => {
-                let result = self.syscall();
+                let result = self.syscall()?;
                 self.pc = next_pc;
 
-                return result;
+                return Ok(result);
             }
             Instruction::EBreak => {
                 self.pc = next_pc;
