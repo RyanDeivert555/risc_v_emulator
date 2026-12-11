@@ -537,14 +537,18 @@ impl Cpu {
                 self.register_file
                     .write(rd, self.pc.wrapping_add(imm.cast_unsigned()));
             }
-            Instruction::Fence => (),
+            Instruction::Fence => std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst),
             Instruction::ECall => {
                 let result = self.syscall();
                 self.pc = next_pc;
 
                 return result;
             }
-            Instruction::EBreak => return Ok(ExecutionResult::Breakpoint),
+            Instruction::EBreak => {
+                self.pc = next_pc;
+
+                return Ok(ExecutionResult::Breakpoint);
+            }
             Instruction::FpuLoad {
                 rd,
                 rs1,

@@ -460,6 +460,7 @@ impl Instruction {
                     0x3 => DataSize::DoubleWord,
                     _ => unsupported(instr),
                 };
+
                 Self::store(instr, size)
             }
 
@@ -474,6 +475,7 @@ impl Instruction {
                     0x7 => Condition::Geu,
                     _ => unsupported(instr),
                 };
+
                 Self::branch(instr, cond)
             }
 
