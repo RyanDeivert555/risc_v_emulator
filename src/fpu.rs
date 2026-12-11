@@ -100,7 +100,10 @@ where
     value.to_bits() as _
 }
 
-fn fpu_fused<F: Float>(a: u64, b: u64, c: u64, rm: Round, op: FusedOp) -> (u64, Status) {
+fn fpu_fused<F>(a: u64, b: u64, c: u64, rm: Round, op: FusedOp) -> (u64, Status)
+where
+    F: Float,
+{
     let a = F::from_bits(a as _);
     let b = F::from_bits(b as _);
     let c = F::from_bits(c as _);
@@ -119,7 +122,10 @@ fn fpu_fused<F: Float>(a: u64, b: u64, c: u64, rm: Round, op: FusedOp) -> (u64, 
     (canonical_bits(value), status)
 }
 
-fn fpu_arithmetic<F: Float>(lhs: u64, rhs: u64, rm: Round, op: FpuArithmeticOp) -> (u64, Status) {
+fn fpu_arithmetic<F>(lhs: u64, rhs: u64, rm: Round, op: FpuArithmeticOp) -> (u64, Status)
+where
+    F: Float,
+{
     let lhs = F::from_bits(lhs as _);
     let rhs = F::from_bits(rhs as _);
 
@@ -133,7 +139,10 @@ fn fpu_arithmetic<F: Float>(lhs: u64, rhs: u64, rm: Round, op: FpuArithmeticOp) 
     (canonical_bits(value), status)
 }
 
-fn fpu_minmax<F: Float>(lhs: u64, rhs: u64, select: impl FnOnce(F, F) -> F) -> (u64, Status) {
+fn fpu_minmax<F>(lhs: u64, rhs: u64, select: impl FnOnce(F, F) -> F) -> (u64, Status)
+where
+    F: Float,
+{
     let lhs = F::from_bits(lhs as _);
     let rhs = F::from_bits(rhs as _);
 
@@ -164,7 +173,10 @@ where
     (canonical_bits(value), status)
 }
 
-fn fpu_float_from_int<F: Float>(operand: u64, rm: Round, op: FromIntOp) -> (u64, Status) {
+fn fpu_float_from_int<F>(operand: u64, rm: Round, op: FromIntOp) -> (u64, Status)
+where
+    F: Float,
+{
     let StatusAnd { status, value } = match op {
         FromIntOp::Signed => F::from_i128_r(i128::from(operand as i32), rm),
         FromIntOp::Unsigned => F::from_u128_r(u128::from(operand as u32), rm),
@@ -175,7 +187,10 @@ fn fpu_float_from_int<F: Float>(operand: u64, rm: Round, op: FromIntOp) -> (u64,
     (value.to_bits() as u64, status)
 }
 
-fn fpu_float_to_int<F: Float>(operand: u64, rm: Round, op: ToIntOp) -> (u64, Status) {
+fn fpu_float_to_int<F>(operand: u64, rm: Round, op: ToIntOp) -> (u64, Status)
+where
+    F: Float,
+{
     let operand = F::from_bits(operand as _);
 
     if operand.is_nan() {
@@ -212,7 +227,10 @@ fn fpu_float_to_int<F: Float>(operand: u64, rm: Round, op: ToIntOp) -> (u64, Sta
     }
 }
 
-fn fpu_compare<F: Float>(lhs: u64, rhs: u64, op: FpuCompare) -> (u64, Status) {
+fn fpu_compare<F>(lhs: u64, rhs: u64, op: FpuCompare) -> (u64, Status)
+where
+    F: Float,
+{
     let lhs = F::from_bits(lhs as _);
     let rhs = F::from_bits(rhs as _);
 
@@ -243,7 +261,10 @@ fn fpu_compare<F: Float>(lhs: u64, rhs: u64, op: FpuCompare) -> (u64, Status) {
     (u64::from(matched), Status::empty())
 }
 
-fn fpu_class<F: Float>(operand: u64) -> u64 {
+fn fpu_class<F>(operand: u64) -> u64
+where
+    F: Float,
+{
     let operand = F::from_bits(operand as _);
 
     // Order matters
