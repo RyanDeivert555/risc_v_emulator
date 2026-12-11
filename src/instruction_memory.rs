@@ -242,18 +242,16 @@ pub enum Instruction {
         rs1: u8,
         width: FloatSize,
     },
-    AtomicLoad {
+    LoadReserved {
         rd: u8,
         rs1: u8,
-        aq: bool,
-        rl: bool,
+        size: DataSize,
     },
-    AtomicStore {
+    StoreConditional {
         rd: u8,
         rs1: u8,
         rs2: u8,
-        aq: bool,
-        rl: bool,
+        size: DataSize,
     },
 }
 
@@ -725,6 +723,19 @@ impl Instruction {
                 Instruction::float_to_double(instr, RoundingMode::from_bits(rm))
             }
             // A extension
+            (_, 0x2, 0b0101111) if f5(instr) == 0x02 && rs2(instr) == 0 => {
+                Instruction::load_reserved(instr, DataSize::Word)
+            }
+            (_, 0x3, 0b0101111) if f5(instr) == 0x02 && rs2(instr) == 0 => {
+                Instruction::load_reserved(instr, DataSize::DoubleWord)
+            }
+            (_, 0x2, 0b0101111) if f5(instr) == 0x03 => {
+                Instruction::store_conditional(instr, DataSize::Word)
+            }
+            (_, 0x3, 0b0101111) if f5(instr) == 0x03 => {
+                Instruction::store_conditional(instr, DataSize::DoubleWord)
+            }
+
             (f7, f3, op) => unimplemented!("0x{:x} 0x{:x} 0b{:b}", f7, f3, op),
         }
     }
@@ -993,6 +1004,23 @@ impl Instruction {
             rs2: rs2(instruction),
             imm: s_type_imm(instruction),
             width,
+        }
+    }
+
+    fn load_reserved(instruction: u32, size: DataSize) -> Self {
+        Self::LoadReserved {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            size,
+        }
+    }
+
+    fn store_conditional(instruction: u32, size: DataSize) -> Self {
+        Self::StoreConditional {
+            rd: rd(instruction),
+            rs1: rs1(instruction),
+            rs2: rs2(instruction),
+            size,
         }
     }
 }
@@ -1523,5 +1551,56 @@ mod test {
                 width: FloatSize::Double,
             }
         );
+    }
+
+    #[test]
+    fn decode_load_reserved_all() {
+        let cases = [
+            (0x100322af, DataSize::Word),       // lr.w      x5, (x6)
+            (0x140322af, DataSize::Word),       // lr.w.aq   x5, (x6)
+            (0x120322af, DataSize::Word),       // lr.w.rl   x5, (x6)
+            (0x160322af, DataSize::Word),       // lr.w.aqrl x5, (x6)
+            (0x100332af, DataSize::DoubleWord), // lr.d      x5, (x6)
+            (0x140332af, DataSize::DoubleWord), // lr.d.aq   x5, (x6)
+            (0x120332af, DataSize::DoubleWord), // lr.d.rl   x5, (x6)
+            (0x160332af, DataSize::DoubleWord), // lr.d.aqrl x5, (x6)
+        ];
+
+        for (raw, size) in cases {
+            assert_eq!(
+                Instruction::new(raw),
+                Instruction::LoadReserved {
+                    rd: 5,
+                    rs1: 6,
+                    size,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn decode_store_conditional_all() {
+        let cases = [
+            (0x187322af, DataSize::Word),       // sc.w      x5, x7, (x6)
+            (0x1c7322af, DataSize::Word),       // sc.w.aq   x5, x7, (x6)
+            (0x1a7322af, DataSize::Word),       // sc.w.rl   x5, x7, (x6)
+            (0x1e7322af, DataSize::Word),       // sc.w.aqrl x5, x7, (x6)
+            (0x187332af, DataSize::DoubleWord), // sc.d      x5, x7, (x6)
+            (0x1c7332af, DataSize::DoubleWord), // sc.d.aq   x5, x7, (x6)
+            (0x1a7332af, DataSize::DoubleWord), // sc.d.rl   x5, x7, (x6)
+            (0x1e7332af, DataSize::DoubleWord), // sc.d.aqrl x5, x7, (x6)
+        ];
+
+        for (raw, size) in cases {
+            assert_eq!(
+                Instruction::new(raw),
+                Instruction::StoreConditional {
+                    rd: 5,
+                    rs1: 6,
+                    rs2: 7,
+                    size,
+                }
+            );
+        }
     }
 }

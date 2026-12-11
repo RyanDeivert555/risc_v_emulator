@@ -8,11 +8,18 @@ use crate::{
     register_file::RegisterFile,
 };
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+struct ReservationSet {
+    addr: u64,
+    size: u64,
+}
+
 pub struct Cpu {
     instruction_memory: InstructionMemory,
     register_file: RegisterFile,
     fpu: Fpu,
     data_memory: DataMemory,
+    reservation_set: Option<ReservationSet>,
     pc: u64,
 }
 
@@ -207,6 +214,7 @@ impl Cpu {
             register_file,
             fpu,
             data_memory,
+            reservation_set: None,
             pc,
         })
     }
@@ -922,14 +930,34 @@ impl Cpu {
 
                 self.register_file.write(rd, result);
             }
-            Instruction::AtomicLoad { rd, rs1, aq, rl } => todo!(),
-            Instruction::AtomicStore {
-                rd,
-                rs1,
-                rs2,
-                aq,
-                rl,
-            } => todo!(),
+            Instruction::LoadReserved { rd, rs1, size } => {
+                let addr = self.register_file.read(rs1);
+
+                self.reservation_set = Some(ReservationSet {
+                    addr,
+                    size: size as _,
+                });
+
+                let data = self.data_memory.read(addr, size, SignExtend::Msb)?;
+
+                self.register_file.write(rd, data);
+            }
+            Instruction::StoreConditional { rd, rs1, rs2, size } => {
+                let addr = self.register_file.read(rs1);
+                let value = self.register_file.read(rs2);
+
+                let new_reservation = ReservationSet {
+                    addr,
+                    size: size as _,
+                };
+
+                if self.reservation_set.take() == Some(new_reservation) {
+                    self.data_memory.write(addr, value, size)?;
+                    self.register_file.write(rd, 0);
+                } else {
+                    self.register_file.write(rd, 1);
+                }
+            }
         }
 
         self.pc = next_pc;
