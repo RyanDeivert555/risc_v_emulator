@@ -6,7 +6,7 @@
 - [x] M
 - [x] F
 - [x] D
-- [ ] A
+- [x] A
 - [ ] C
 - [ ] Zicsr
 - [ ] Linux syscalls
