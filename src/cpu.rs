@@ -518,22 +518,35 @@ impl Cpu {
                 };
 
                 if branch {
-                    next_pc = self.pc.wrapping_add(imm.cast_unsigned());
+                    let target = self.pc.wrapping_add(imm.cast_unsigned());
+                    if !target.is_multiple_of(4) {
+                        return Err(FetchError::Misaligned { pc: target }.into());
+                    }
+
+                    next_pc = target;
                 }
             }
             Instruction::Jal { rd, imm } => {
-                self.register_file.write(rd, self.pc.wrapping_add(4));
+                let target = self.pc.wrapping_add(imm.cast_unsigned());
+                if !target.is_multiple_of(4) {
+                    return Err(FetchError::Misaligned { pc: target }.into());
+                }
 
-                next_pc = self.pc.wrapping_add(imm.cast_unsigned());
+                self.register_file.write(rd, next_pc);
+                next_pc = target;
             }
             Instruction::Jalr { rd, rs1, imm } => {
-                next_pc = self
+                let target = self
                     .register_file
                     .read(rs1)
                     .wrapping_add(imm.cast_unsigned())
                     & !1;
+                if !target.is_multiple_of(4) {
+                    return Err(FetchError::Misaligned { pc: target }.into());
+                }
 
-                self.register_file.write(rd, self.pc.wrapping_add(4));
+                self.register_file.write(rd, next_pc);
+                next_pc = target;
             }
             Instruction::Lui { rd, imm } => {
                 self.register_file.write(rd, imm.cast_unsigned());
