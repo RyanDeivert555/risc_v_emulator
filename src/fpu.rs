@@ -68,15 +68,15 @@ impl From<FloatSize> for DataSize {
     }
 }
 
-fn box_f32(f: f32) -> u64 {
-    0xffff_ffff_0000_0000 | (f.to_bits() as u64)
+fn box_f32(bits: u32) -> u64 {
+    0xffff_ffff_0000_0000 | u64::from(bits)
 }
 
-fn unbox_f32(raw: u64) -> f32 {
+fn unbox_f32(raw: u64) -> u64 {
     if raw >> 32 == 0xffff_ffff {
-        f32::from_bits(raw as u32)
+        raw & 0xffff_ffff
     } else {
-        f32::from_bits(0x7fc0_0000) // quiet NAN pattern
+        0x7fc0_0000 // quiet NAN pattern
     }
 }
 
@@ -178,33 +178,19 @@ impl Fpu {
         self.registers[reg as usize] = value;
     }
 
-    fn read_single(&self, reg: u8) -> f32 {
-        unbox_f32(self.registers[reg as usize])
-    }
-
-    fn write_single(&mut self, reg: u8, value: f32) {
-        self.registers[reg as usize] = box_f32(value);
-    }
-
-    fn read_double(&self, reg: u8) -> f64 {
-        f64::from_bits(self.registers[reg as usize])
-    }
-
-    fn write_double(&mut self, reg: u8, value: f64) {
-        self.registers[reg as usize] = value.to_bits();
-    }
-
     pub fn read(&self, reg: u8, size: FloatSize) -> u64 {
+        let raw = self.registers[reg as usize];
+
         match size {
-            FloatSize::Single => self.read_single(reg).to_bits() as _,
-            FloatSize::Double => self.read_double(reg).to_bits(),
+            FloatSize::Single => unbox_f32(raw),
+            FloatSize::Double => raw,
         }
     }
 
     pub fn write(&mut self, reg: u8, value: u64, size: FloatSize) {
-        match size {
-            FloatSize::Single => self.write_single(reg, f32::from_bits(value as _)),
-            FloatSize::Double => self.write_double(reg, f64::from_bits(value)),
+        self.registers[reg as usize] = match size {
+            FloatSize::Single => box_f32(value as u32),
+            FloatSize::Double => value,
         }
     }
 

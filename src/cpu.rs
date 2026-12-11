@@ -647,8 +647,8 @@ impl Cpu {
                 op,
                 width,
             } => {
-                let lhs = self.fpu.read_raw(rs1);
-                let rhs = self.fpu.read_raw(rs2);
+                let lhs = self.fpu.read(rs1, width);
+                let rhs = self.fpu.read(rs2, width);
 
                 let result = self.fpu.sign_injection(lhs, rhs, op, width);
 
