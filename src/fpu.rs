@@ -76,14 +76,49 @@ fn unbox_f32(raw: u64) -> u64 {
     if raw >> 32 == 0xffff_ffff {
         raw & 0xffff_ffff
     } else {
-        0x7fc0_0000 // quiet NAN pattern
+        0x7fc0_0000 // canonical single-precision qNaN
     }
 }
 
-fn fpu_min<F>(lhs: u64, rhs: u64) -> (F, Status)
+fn canonical_bits<F>(value: F) -> u64
 where
     F: Float,
 {
+    let value = if value.is_nan() { F::NAN } else { value };
+
+    value.to_bits() as _
+}
+
+fn fpu_fused<F: Float>(a: u64, b: u64, c: u64, rm: Round, op: FusedOp) -> (u64, Status) {
+    let a = F::from_bits(a as _);
+    let b = F::from_bits(b as _);
+    let c = F::from_bits(c as _);
+
+    let StatusAnd { status, value } = match op {
+        FusedOp::Add => a.mul_add_r(b, c, rm),
+        FusedOp::Sub => a.mul_add_r(b, -c, rm),
+        FusedOp::NegateSub => (-a).mul_add_r(b, c, rm),
+        FusedOp::NegateAdd => (-a).mul_add_r(b, -c, rm),
+    };
+
+    (canonical_bits(value), status)
+}
+
+fn fpu_arithmetic<F: Float>(lhs: u64, rhs: u64, rm: Round, op: FpuArithmeticOp) -> (u64, Status) {
+    let lhs = F::from_bits(lhs as _);
+    let rhs = F::from_bits(rhs as _);
+
+    let StatusAnd { status, value } = match op {
+        FpuArithmeticOp::Add => lhs.add_r(rhs, rm),
+        FpuArithmeticOp::Sub => lhs.add_r(-rhs, rm),
+        FpuArithmeticOp::Mul => lhs.mul_r(rhs, rm),
+        FpuArithmeticOp::Div => lhs.div_r(rhs, rm),
+    };
+
+    (canonical_bits(value), status)
+}
+
+fn fpu_minmax<F: Float>(lhs: u64, rhs: u64, select: impl FnOnce(F, F) -> F) -> (u64, Status) {
     let lhs = F::from_bits(lhs as _);
     let rhs = F::from_bits(rhs as _);
 
@@ -97,39 +132,103 @@ where
         (true, true) => F::NAN,
         (true, false) => rhs,
         (false, true) => lhs,
-        (false, false) => lhs.minimum(rhs),
+        (false, false) => select(lhs, rhs),
     };
 
-    (res, status)
+    (res.to_bits() as _, status)
 }
 
-fn fpu_max<F>(lhs: u64, rhs: u64) -> (F, Status)
+fn fpu_convert<Src, Dst>(operand: u64, rm: Round) -> (u64, Status)
 where
-    F: Float,
+    Src: Float + FloatConvert<Dst>,
+    Dst: Float,
 {
+    let operand = Src::from_bits(operand as _);
+    let StatusAnd { status, value }: StatusAnd<Dst> = operand.convert_r(rm, &mut false);
+
+    (canonical_bits(value), status)
+}
+
+fn fpu_float_from_int<F: Float>(operand: u64, rm: Round, op: FromIntOp) -> (u64, Status) {
+    let StatusAnd { status, value } = match op {
+        FromIntOp::Signed => F::from_i128_r(i128::from(operand as i32), rm),
+        FromIntOp::Unsigned => F::from_u128_r(u128::from(operand as u32), rm),
+        FromIntOp::SignedDouble => F::from_i128_r(i128::from(operand as i64), rm),
+        FromIntOp::UnsignedDouble => F::from_u128_r(u128::from(operand), rm),
+    };
+
+    (value.to_bits() as u64, status)
+}
+
+fn fpu_float_to_int<F: Float>(operand: u64, rm: Round, op: ToIntOp) -> (u64, Status) {
+    let operand = F::from_bits(operand as _);
+
+    if operand.is_nan() {
+        let out = match op {
+            ToIntOp::Signed => i32::MAX as i64 as u64,
+            ToIntOp::SignedDouble => i64::MAX.cast_unsigned(),
+            ToIntOp::Unsigned | ToIntOp::UnsignedDouble => u64::MAX,
+        };
+
+        return (out, Status::INVALID_OP);
+    }
+
+    match op {
+        ToIntOp::Signed => {
+            let StatusAnd { status, value } = operand.to_i128_r(32, rm, &mut false);
+
+            (value as u32 as i32 as i64 as u64, status)
+        }
+        ToIntOp::Unsigned => {
+            let StatusAnd { status, value } = operand.to_u128_r(32, rm, &mut false);
+
+            (value as u32 as i32 as i64 as u64, status)
+        }
+        ToIntOp::SignedDouble => {
+            let StatusAnd { status, value } = operand.to_i128_r(64, rm, &mut false);
+
+            (value as i64 as u64, status)
+        }
+        ToIntOp::UnsignedDouble => {
+            let StatusAnd { status, value } = operand.to_u128_r(64, rm, &mut false);
+
+            (value as u64, status)
+        }
+    }
+}
+
+fn fpu_compare<F: Float>(lhs: u64, rhs: u64, op: FpuCompare) -> (u64, Status) {
     let lhs = F::from_bits(lhs as _);
     let rhs = F::from_bits(rhs as _);
 
-    let status = if lhs.is_signaling() || rhs.is_signaling() {
-        Status::INVALID_OP
-    } else {
-        Status::empty()
-    };
+    if lhs.is_nan() || rhs.is_nan() {
+        let signaling = match op {
+            FpuCompare::Equal => lhs.is_signaling() || rhs.is_signaling(),
+            FpuCompare::LessThan | FpuCompare::LessThanOrEqual => true,
+        };
+        let status = if signaling {
+            Status::INVALID_OP
+        } else {
+            Status::empty()
+        };
 
-    let res = match (lhs.is_nan(), rhs.is_nan()) {
-        (true, true) => F::NAN,
-        (true, false) => rhs,
-        (false, true) => lhs,
-        (false, false) => lhs.maximum(rhs),
-    };
+        return (0, status);
+    }
 
-    (res, status)
+    let matched = matches!(
+        (op, lhs.partial_cmp(&rhs)),
+        (FpuCompare::Equal, Some(Ordering::Equal))
+            | (FpuCompare::LessThan, Some(Ordering::Less))
+            | (
+                FpuCompare::LessThanOrEqual,
+                Some(Ordering::Less | Ordering::Equal)
+            )
+    );
+
+    (u64::from(matched), Status::empty())
 }
 
-fn fpu_class<F>(operand: u64) -> u64
-where
-    F: Float,
-{
+fn fpu_class<F: Float>(operand: u64) -> u64 {
     let operand = F::from_bits(operand as _);
 
     // Order matters
@@ -266,92 +365,14 @@ impl Fpu {
         op: FusedOp,
         width: FloatSize,
     ) -> u64 {
-        use FusedOp as Op;
-
         let rm = self.resolve_rounding(rm).to_ulp();
+        let (value, status) = match width {
+            FloatSize::Single => fpu_fused::<Single>(a, b, c, rm, op),
+            FloatSize::Double => fpu_fused::<Double>(a, b, c, rm, op),
+        };
+        self.accumulate_flags(status);
 
-        match (op, width) {
-            (Op::Add, FloatSize::Single) => {
-                let a = Single::from_bits(a as _);
-                let b = Single::from_bits(b as _);
-                let c = Single::from_bits(c as _);
-
-                let StatusAnd { status, value } = a.mul_add_r(b, c, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::Add, FloatSize::Double) => {
-                let a = Double::from_bits(a as _);
-                let b = Double::from_bits(b as _);
-                let c = Double::from_bits(c as _);
-
-                let StatusAnd { status, value } = a.mul_add_r(b, c, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::Sub, FloatSize::Single) => {
-                let a = Single::from_bits(a as _);
-                let b = Single::from_bits(b as _);
-                let c = Single::from_bits(c as _);
-
-                let StatusAnd { status, value } = a.mul_add_r(b, -c, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::Sub, FloatSize::Double) => {
-                let a = Double::from_bits(a as _);
-                let b = Double::from_bits(b as _);
-                let c = Double::from_bits(c as _);
-
-                let StatusAnd { status, value } = a.mul_add_r(b, -c, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::NegateSub, FloatSize::Single) => {
-                let a = Single::from_bits(a as _);
-                let b = Single::from_bits(b as _);
-                let c = Single::from_bits(c as _);
-
-                let StatusAnd { status, value } = (-a).mul_add_r(b, c, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::NegateSub, FloatSize::Double) => {
-                let a = Double::from_bits(a as _);
-                let b = Double::from_bits(b as _);
-                let c = Double::from_bits(c as _);
-
-                let StatusAnd { status, value } = (-a).mul_add_r(b, c, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::NegateAdd, FloatSize::Single) => {
-                let a = Single::from_bits(a as _);
-                let b = Single::from_bits(b as _);
-                let c = Single::from_bits(c as _);
-
-                let StatusAnd { status, value } = (-a).mul_add_r(b, -c, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::NegateAdd, FloatSize::Double) => {
-                let a = Double::from_bits(a as _);
-                let b = Double::from_bits(b as _);
-                let c = Double::from_bits(c as _);
-
-                let StatusAnd { status, value } = (-a).mul_add_r(b, -c, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-        }
+        value
     }
 
     pub fn arithmetic(
@@ -362,84 +383,14 @@ impl Fpu {
         op: FpuArithmeticOp,
         width: FloatSize,
     ) -> u64 {
-        use FpuArithmeticOp as Op;
-
         let rm = self.resolve_rounding(rm).to_ulp();
+        let (value, status) = match width {
+            FloatSize::Single => fpu_arithmetic::<Single>(lhs, rhs, rm, op),
+            FloatSize::Double => fpu_arithmetic::<Double>(lhs, rhs, rm, op),
+        };
+        self.accumulate_flags(status);
 
-        match (op, width) {
-            (Op::Add, FloatSize::Single) => {
-                let lhs = Single::from_bits(lhs as _);
-                let rhs = Single::from_bits(rhs as _);
-
-                let StatusAnd { status, value } = lhs.add_r(rhs, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::Add, FloatSize::Double) => {
-                let lhs = Double::from_bits(lhs as _);
-                let rhs = Double::from_bits(rhs as _);
-
-                let StatusAnd { status, value } = lhs.add_r(rhs, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::Sub, FloatSize::Single) => {
-                let lhs = Single::from_bits(lhs as _);
-                let rhs = Single::from_bits(rhs as _);
-
-                let StatusAnd { status, value } = lhs.add_r(-rhs, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::Sub, FloatSize::Double) => {
-                let lhs = Double::from_bits(lhs as _);
-                let rhs = Double::from_bits(rhs as _);
-
-                let StatusAnd { status, value } = lhs.add_r(-rhs, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::Mul, FloatSize::Single) => {
-                let lhs = Single::from_bits(lhs as _);
-                let rhs = Single::from_bits(rhs as _);
-
-                let StatusAnd { status, value } = lhs.mul_r(rhs, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::Mul, FloatSize::Double) => {
-                let lhs = Double::from_bits(lhs as _);
-                let rhs = Double::from_bits(rhs as _);
-
-                let StatusAnd { status, value } = lhs.mul_r(rhs, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::Div, FloatSize::Single) => {
-                let lhs = Single::from_bits(lhs as _);
-                let rhs = Single::from_bits(rhs as _);
-
-                let StatusAnd { status, value } = lhs.div_r(rhs, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::Div, FloatSize::Double) => {
-                let lhs = Double::from_bits(lhs as _);
-                let rhs = Double::from_bits(rhs as _);
-
-                let StatusAnd { status, value } = lhs.div_r(rhs, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-        }
+        value
     }
 
     pub fn sqrt(&mut self, operand: u64, rm: RoundingMode, width: FloatSize) -> u64 {
@@ -451,114 +402,67 @@ impl Fpu {
                     ieee_apsqrt::sqrt_accurate(operand as u32, rm);
                 self.accumulate_flags(status);
 
-                value as _
+                canonical_bits(Single::from_bits(u128::from(value)))
             }
             FloatSize::Double => {
                 let (StatusAnd { status, value }, _) = ieee_apsqrt::sqrt_accurate(operand, rm);
                 self.accumulate_flags(status);
 
-                value
+                canonical_bits(Double::from_bits(u128::from(value)))
             }
         }
     }
 
     pub fn sign_injection(&self, lhs: u64, rhs: u64, op: SignInjectionOp, width: FloatSize) -> u64 {
-        use SignInjectionOp as Op;
+        let sign_bit = match width {
+            FloatSize::Single => 1u64 << 31,
+            FloatSize::Double => 1u64 << 63,
+        };
+        let mag_mask = sign_bit - 1;
 
-        match (op, width) {
-            (Op::Standard, FloatSize::Single) => {
-                let lhs = lhs & 0x7fff_ffff;
-                let rhs = rhs & 0x8000_0000;
+        let sign = match op {
+            SignInjectionOp::Standard => rhs & sign_bit,
+            SignInjectionOp::Negate => !rhs & sign_bit,
+            SignInjectionOp::Xor => (lhs ^ rhs) & sign_bit,
+        };
 
-                lhs | rhs
-            }
-            (Op::Standard, FloatSize::Double) => {
-                let lhs = lhs & 0x7fff_ffff_ffff_ffff;
-                let rhs = rhs & 0x8000_0000_0000_0000;
-
-                lhs | rhs
-            }
-            (Op::Negate, FloatSize::Single) => {
-                let lhs = lhs & 0x7fff_ffff;
-                let rhs = !rhs & 0x8000_0000;
-
-                lhs | rhs
-            }
-            (Op::Negate, FloatSize::Double) => {
-                let lhs = lhs & 0x7fff_ffff_ffff_ffff;
-                let rhs = !rhs & 0x8000_0000_0000_0000;
-
-                lhs | rhs
-            }
-            (Op::Xor, FloatSize::Single) => {
-                let sign = lhs & 0x7fff_ffff;
-                let rest = (lhs ^ rhs) & 0x8000_0000;
-
-                sign | rest
-            }
-            (Op::Xor, FloatSize::Double) => {
-                let sign = lhs & 0x7fff_ffff_ffff_ffff;
-                let rest = (lhs ^ rhs) & 0x8000_0000_0000_0000;
-
-                sign | rest
-            }
-        }
+        (lhs & mag_mask) | sign
     }
 
     pub fn min(&mut self, lhs: u64, rhs: u64, width: FloatSize) -> u64 {
-        match width {
-            FloatSize::Single => {
-                let (value, status) = fpu_min::<Single>(lhs, rhs);
-                self.accumulate_flags(status);
+        let (value, status) = match width {
+            FloatSize::Single => fpu_minmax::<Single>(lhs, rhs, Float::minimum),
+            FloatSize::Double => fpu_minmax::<Double>(lhs, rhs, Float::minimum),
+        };
+        self.accumulate_flags(status);
 
-                value.to_bits() as _
-            }
-            FloatSize::Double => {
-                let (value, status) = fpu_min::<Double>(lhs, rhs);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-        }
+        value
     }
 
     pub fn max(&mut self, lhs: u64, rhs: u64, width: FloatSize) -> u64 {
-        match width {
-            FloatSize::Single => {
-                let (value, status) = fpu_max::<Single>(lhs, rhs);
-                self.accumulate_flags(status);
+        let (value, status) = match width {
+            FloatSize::Single => fpu_minmax::<Single>(lhs, rhs, Float::maximum),
+            FloatSize::Double => fpu_minmax::<Double>(lhs, rhs, Float::maximum),
+        };
+        self.accumulate_flags(status);
 
-                value.to_bits() as _
-            }
-            FloatSize::Double => {
-                let (value, status) = fpu_max::<Double>(lhs, rhs);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-        }
+        value
     }
 
     pub fn double_to_single(&mut self, operand: u64, rm: RoundingMode) -> u64 {
         let rm = self.resolve_rounding(rm).to_ulp();
-
-        let operand = Double::from_bits(operand as _);
-
-        let StatusAnd { status, value }: StatusAnd<Single> = operand.convert_r(rm, &mut false);
+        let (value, status) = fpu_convert::<Double, Single>(operand, rm);
         self.accumulate_flags(status);
 
-        value.to_bits() as _
+        value
     }
 
     pub fn single_to_double(&mut self, operand: u64, rm: RoundingMode) -> u64 {
         let rm = self.resolve_rounding(rm).to_ulp();
-
-        let operand = Single::from_bits(operand as _);
-
-        let StatusAnd { status, value }: StatusAnd<Double> = operand.convert_r(rm, &mut false);
+        let (value, status) = fpu_convert::<Single, Double>(operand, rm);
         self.accumulate_flags(status);
 
-        value.to_bits() as _
+        value
     }
 
     pub fn float_from_int(
@@ -568,60 +472,14 @@ impl Fpu {
         op: FromIntOp,
         width: FloatSize,
     ) -> u64 {
-        use FromIntOp as Op;
-
         let rm = self.resolve_rounding(rm).to_ulp();
+        let (value, status) = match width {
+            FloatSize::Single => fpu_float_from_int::<Single>(operand, rm, op),
+            FloatSize::Double => fpu_float_from_int::<Double>(operand, rm, op),
+        };
+        self.accumulate_flags(status);
 
-        match (op, width) {
-            (Op::Signed, FloatSize::Single) => {
-                let StatusAnd { status, value } = Single::from_i128_r(operand as i32 as _, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::Signed, FloatSize::Double) => {
-                let StatusAnd { status, value } = Double::from_i128_r(operand as i32 as _, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::Unsigned, FloatSize::Single) => {
-                let StatusAnd { status, value } = Single::from_u128_r(operand as u32 as _, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::Unsigned, FloatSize::Double) => {
-                let StatusAnd { status, value } = Double::from_u128_r(operand as u32 as _, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::SignedDouble, FloatSize::Single) => {
-                let StatusAnd { status, value } = Single::from_i128_r(operand as i64 as _, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::SignedDouble, FloatSize::Double) => {
-                let StatusAnd { status, value } = Double::from_i128_r(operand as i64 as _, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::UnsignedDouble, FloatSize::Single) => {
-                let StatusAnd { status, value } = Single::from_u128_r(operand as _, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-            (Op::UnsignedDouble, FloatSize::Double) => {
-                let StatusAnd { status, value } = Double::from_i128_r(operand as _, rm);
-                self.accumulate_flags(status);
-
-                value.to_bits() as _
-            }
-        }
+        value
     }
 
     pub fn float_to_int(
@@ -631,225 +489,24 @@ impl Fpu {
         op: ToIntOp,
         width: FloatSize,
     ) -> u64 {
-        use ToIntOp as Op;
-
         let rm = self.resolve_rounding(rm).to_ulp();
+        let (value, status) = match width {
+            FloatSize::Single => fpu_float_to_int::<Single>(operand, rm, op),
+            FloatSize::Double => fpu_float_to_int::<Double>(operand, rm, op),
+        };
+        self.accumulate_flags(status);
 
-        match (op, width) {
-            (Op::Signed, FloatSize::Single) => {
-                let operand = Single::from_bits(operand as _);
-
-                if operand.is_nan() {
-                    self.accumulate_flags(Status::INVALID_OP);
-
-                    i32::MAX as i64 as _
-                } else {
-                    let StatusAnd { status, value } = operand.to_i128_r(32, rm, &mut false);
-                    self.accumulate_flags(status);
-
-                    value as u32 as i32 as i64 as _
-                }
-            }
-            (Op::Signed, FloatSize::Double) => {
-                let operand = Double::from_bits(operand as _);
-
-                if operand.is_nan() {
-                    self.accumulate_flags(Status::INVALID_OP);
-
-                    i32::MAX as i64 as _
-                } else {
-                    let StatusAnd { status, value } = operand.to_i128_r(32, rm, &mut false);
-                    self.accumulate_flags(status);
-
-                    value as u32 as i32 as i64 as _
-                }
-            }
-            (Op::Unsigned, FloatSize::Single) => {
-                let operand = Single::from_bits(operand as _);
-
-                if operand.is_nan() {
-                    self.accumulate_flags(Status::INVALID_OP);
-
-                    u64::MAX
-                } else {
-                    let StatusAnd { status, value } = operand.to_u128_r(32, rm, &mut false);
-                    self.accumulate_flags(status);
-
-                    value as u32 as i32 as i64 as _
-                }
-            }
-            (Op::Unsigned, FloatSize::Double) => {
-                let operand = Double::from_bits(operand as _);
-
-                if operand.is_nan() {
-                    self.accumulate_flags(Status::INVALID_OP);
-
-                    u64::MAX
-                } else {
-                    let StatusAnd { status, value } = operand.to_u128_r(32, rm, &mut false);
-                    self.accumulate_flags(status);
-
-                    value as u32 as i32 as i64 as _
-                }
-            }
-            (Op::SignedDouble, FloatSize::Single) => {
-                let operand = Single::from_bits(operand as _);
-
-                if operand.is_nan() {
-                    self.accumulate_flags(Status::INVALID_OP);
-
-                    i64::MAX.cast_unsigned()
-                } else {
-                    let StatusAnd { status, value } = operand.to_i128_r(64, rm, &mut false);
-                    self.accumulate_flags(status);
-
-                    value as i64 as _
-                }
-            }
-            (Op::SignedDouble, FloatSize::Double) => {
-                let operand = Double::from_bits(operand as _);
-
-                if operand.is_nan() {
-                    self.accumulate_flags(Status::INVALID_OP);
-
-                    i64::MAX.cast_unsigned()
-                } else {
-                    let StatusAnd { status, value } = operand.to_i128_r(64, rm, &mut false);
-                    self.accumulate_flags(status);
-
-                    value as i64 as _
-                }
-            }
-            (Op::UnsignedDouble, FloatSize::Single) => {
-                let operand = Single::from_bits(operand as _);
-
-                if operand.is_nan() {
-                    self.accumulate_flags(Status::INVALID_OP);
-
-                    u64::MAX
-                } else {
-                    let StatusAnd { status, value } = operand.to_u128_r(64, rm, &mut false);
-                    self.accumulate_flags(status);
-
-                    value as _
-                }
-            }
-            (Op::UnsignedDouble, FloatSize::Double) => {
-                let operand = Double::from_bits(operand as _);
-
-                if operand.is_nan() {
-                    self.accumulate_flags(Status::INVALID_OP);
-
-                    u64::MAX
-                } else {
-                    let StatusAnd { status, value } = operand.to_u128_r(64, rm, &mut false);
-                    self.accumulate_flags(status);
-
-                    value as _
-                }
-            }
-        }
+        value
     }
 
     pub fn compare(&mut self, lhs: u64, rhs: u64, op: FpuCompare, width: FloatSize) -> u64 {
-        use FpuCompare as Op;
+        let (value, status) = match width {
+            FloatSize::Single => fpu_compare::<Single>(lhs, rhs, op),
+            FloatSize::Double => fpu_compare::<Double>(lhs, rhs, op),
+        };
+        self.accumulate_flags(status);
 
-        match (op, width) {
-            (Op::Equal, FloatSize::Single) => {
-                let lhs = Single::from_bits(lhs as _);
-                let rhs = Single::from_bits(rhs as _);
-
-                if lhs.is_nan() || rhs.is_nan() {
-                    if lhs.is_signaling() || rhs.is_signaling() {
-                        self.accumulate_flags(Status::INVALID_OP);
-                    }
-
-                    0
-                } else {
-                    match lhs.partial_cmp(&rhs) {
-                        Some(Ordering::Equal) => 1,
-                        _ => 0,
-                    }
-                }
-            }
-            (Op::Equal, FloatSize::Double) => {
-                let lhs = Double::from_bits(lhs as _);
-                let rhs = Double::from_bits(rhs as _);
-
-                if lhs.is_nan() || rhs.is_nan() {
-                    if lhs.is_signaling() || rhs.is_signaling() {
-                        self.accumulate_flags(Status::INVALID_OP);
-                    }
-
-                    0
-                } else {
-                    match lhs.partial_cmp(&rhs) {
-                        Some(Ordering::Equal) => 1,
-                        _ => 0,
-                    }
-                }
-            }
-            (Op::LessThan, FloatSize::Single) => {
-                let lhs = Single::from_bits(lhs as _);
-                let rhs = Single::from_bits(rhs as _);
-
-                if lhs.is_nan() || rhs.is_nan() {
-                    self.accumulate_flags(Status::INVALID_OP);
-
-                    0
-                } else {
-                    match lhs.partial_cmp(&rhs) {
-                        Some(Ordering::Less) => 1,
-                        _ => 0,
-                    }
-                }
-            }
-            (Op::LessThan, FloatSize::Double) => {
-                let lhs = Double::from_bits(lhs as _);
-                let rhs = Double::from_bits(rhs as _);
-
-                if lhs.is_nan() || rhs.is_nan() {
-                    self.accumulate_flags(Status::INVALID_OP);
-
-                    0
-                } else {
-                    match lhs.partial_cmp(&rhs) {
-                        Some(Ordering::Less) => 1,
-                        _ => 0,
-                    }
-                }
-            }
-            (Op::LessThanOrEqual, FloatSize::Single) => {
-                let lhs = Single::from_bits(lhs as _);
-                let rhs = Single::from_bits(rhs as _);
-
-                if lhs.is_nan() || rhs.is_nan() {
-                    self.accumulate_flags(Status::INVALID_OP);
-
-                    0
-                } else {
-                    match lhs.partial_cmp(&rhs) {
-                        Some(Ordering::Less | Ordering::Equal) => 1,
-                        _ => 0,
-                    }
-                }
-            }
-            (Op::LessThanOrEqual, FloatSize::Double) => {
-                let lhs = Double::from_bits(lhs as _);
-                let rhs = Double::from_bits(rhs as _);
-
-                if lhs.is_nan() || rhs.is_nan() {
-                    self.accumulate_flags(Status::INVALID_OP);
-
-                    0
-                } else {
-                    match lhs.partial_cmp(&rhs) {
-                        Some(Ordering::Less | Ordering::Equal) => 1,
-                        _ => 0,
-                    }
-                }
-            }
-        }
+        value
     }
 
     pub fn move_float_to_int(&self, operand: u64, width: FloatSize) -> u64 {
@@ -861,7 +518,7 @@ impl Fpu {
 
     pub fn move_int_to_float(&self, operand: u64, width: FloatSize) -> u64 {
         match width {
-            FloatSize::Single => 0xffff_ffff_0000_0000 | (operand & 0xffff_ffff),
+            FloatSize::Single => box_f32(operand as _),
             FloatSize::Double => operand,
         }
     }
