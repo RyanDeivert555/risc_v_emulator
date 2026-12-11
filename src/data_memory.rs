@@ -80,6 +80,10 @@ impl DataMemory {
         }
     }
 
+    pub fn check_access(&self, addr: u64, size: DataSize) -> Result<(), AddrError> {
+        self.aligned_slot(addr, size).map(|_| ())
+    }
+
     pub fn read(&self, addr: u64, size: DataSize, extend: SignExtend) -> Result<u64, AddrError> {
         let slot = self.aligned_slot(addr, size)?;
         let raw = (self.ram[slot.index].load(Ordering::Relaxed) >> slot.shift) & slot.mask;

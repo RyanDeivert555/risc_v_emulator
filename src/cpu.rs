@@ -562,6 +562,7 @@ impl Cpu {
                     .read(addr, width.into(), SignExtend::Zero)?;
 
                 self.fpu.write(rd, data, width);
+                self.reservation_set = None;
             }
             Instruction::FpuStore {
                 rs1,
@@ -574,6 +575,7 @@ impl Cpu {
                 let addr = base.wrapping_add(imm.cast_unsigned());
 
                 self.data_memory.write(addr, value, width.into())?;
+                self.reservation_set = None;
             }
             Instruction::FpuArithmetic {
                 rd,
@@ -752,6 +754,8 @@ impl Cpu {
                 let addr = self.register_file.read(rs1);
                 let value = self.register_file.read(rs2);
 
+                self.data_memory.check_access(addr, size)?;
+
                 let new_reservation = ReservationSet { addr, size };
 
                 if self.reservation_set.take() == Some(new_reservation) {
@@ -806,6 +810,7 @@ impl Cpu {
                         },
                     })?;
 
+                self.reservation_set = None;
                 self.register_file.write(rd, old);
             }
         }
