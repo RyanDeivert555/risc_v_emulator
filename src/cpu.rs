@@ -792,6 +792,10 @@ impl Cpu {
             } => {
                 let addr = self.register_file.read(rs1);
                 let data = self.data_memory.atomic_read(addr, size, ordering)?;
+                let data = match size {
+                    DataSize::Word => data as u32 as i32 as i64 as _,
+                    _ => data,
+                };
 
                 self.reservation_set = Some(ReservationSet { addr, size });
 
@@ -862,6 +866,11 @@ impl Cpu {
                             WordSize::Double => old.max(rhs),
                         },
                     })?;
+
+                let old = match width {
+                    WordSize::Single => old as u32 as i32 as i64 as _,
+                    WordSize::Double => old,
+                };
 
                 self.reservation_set = None;
                 self.register_file.write(rd, old);
