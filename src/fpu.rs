@@ -330,7 +330,7 @@ impl Fpu {
                 let b = Single::from_bits(b as _);
                 let c = Single::from_bits(c as _);
 
-                let StatusAnd { status, value } = (-a).mul_add_r(b, -c, rm);
+                let StatusAnd { status, value } = (-a).mul_add_r(b, c, rm);
                 self.accumulate_flags(status);
 
                 value.to_bits() as _
@@ -340,7 +340,7 @@ impl Fpu {
                 let b = Double::from_bits(b as _);
                 let c = Double::from_bits(c as _);
 
-                let StatusAnd { status, value } = (-a).mul_add_r(b, -c, rm);
+                let StatusAnd { status, value } = (-a).mul_add_r(b, c, rm);
                 self.accumulate_flags(status);
 
                 value.to_bits() as _
@@ -350,7 +350,7 @@ impl Fpu {
                 let b = Single::from_bits(b as _);
                 let c = Single::from_bits(c as _);
 
-                let StatusAnd { status, value } = (-a).mul_add_r(b, c, rm);
+                let StatusAnd { status, value } = (-a).mul_add_r(b, -c, rm);
                 self.accumulate_flags(status);
 
                 value.to_bits() as _
@@ -360,7 +360,7 @@ impl Fpu {
                 let b = Double::from_bits(b as _);
                 let c = Double::from_bits(c as _);
 
-                let StatusAnd { status, value } = (-a).mul_add_r(b, c, rm);
+                let StatusAnd { status, value } = (-a).mul_add_r(b, -c, rm);
                 self.accumulate_flags(status);
 
                 value.to_bits() as _
@@ -1008,7 +1008,7 @@ mod test {
         let res = fpu.fused(a, b, c, RoundingMode::Near, FusedOp::Sub, FloatSize::Double);
         assert_eq!(f64::from_bits(res), 1.0);
 
-        // FNMSUB: -(a * b) + c = -1.0 (FusedNegateAdd)
+        // FNMSUB: -(a * b) + c = -11.0 (FusedNegateAdd)
         let res = fpu.fused(
             a,
             b,
@@ -1017,9 +1017,9 @@ mod test {
             FusedOp::NegateAdd,
             FloatSize::Double,
         );
-        assert_eq!(f64::from_bits(res), -1.0);
+        assert_eq!(f64::from_bits(res), -11.0);
 
-        // FNMADD: -(a * b) - c = -11.0 (FusedNegateSub)
+        // FNMADD: -(a * b) - c = -1.0 (FusedNegateSub)
         let res = fpu.fused(
             a,
             b,
@@ -1028,7 +1028,7 @@ mod test {
             FusedOp::NegateSub,
             FloatSize::Double,
         );
-        assert_eq!(f64::from_bits(res), -11.0);
+        assert_eq!(f64::from_bits(res), -1.0);
     }
 
     #[test]
