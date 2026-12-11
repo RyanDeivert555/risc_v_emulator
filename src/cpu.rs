@@ -25,6 +25,7 @@ pub struct Cpu {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum CpuStepError {
+    IllegalInstruction { pc: u64, instruction: Instruction },
     InstructionMemory(FetchError),
     DataMemory(AddrError),
     UnsupportedSyscall(u64),
@@ -33,6 +34,9 @@ pub enum CpuStepError {
 impl std::fmt::Display for CpuStepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::IllegalInstruction { pc, instruction } => {
+                write!(f, "invalid instruction {:?} at pc 0x{:x}", instruction, pc)
+            }
             Self::InstructionMemory(FetchError::OutOfRange { pc }) => {
                 write!(f, "instruction out of range at pc 0x{:x}", pc)
             }
@@ -493,6 +497,7 @@ impl Cpu {
                 let addr = base.wrapping_add(imm.cast_unsigned());
 
                 self.data_memory.write(addr, value, size)?;
+                self.reservation_set = None;
             }
             Instruction::Branch {
                 rs1,
@@ -562,7 +567,6 @@ impl Cpu {
                     .read(addr, width.into(), SignExtend::Zero)?;
 
                 self.fpu.write(rd, data, width);
-                self.reservation_set = None;
             }
             Instruction::FpuStore {
                 rs1,
@@ -588,7 +592,12 @@ impl Cpu {
                 let lhs = self.fpu.read(rs1, width);
                 let rhs = self.fpu.read(rs2, width);
 
-                let result = self.fpu.arithmetic(lhs, rhs, rm, op, width);
+                let result = self.fpu.arithmetic(lhs, rhs, rm, op, width).ok_or(
+                    CpuStepError::IllegalInstruction {
+                        instruction,
+                        pc: self.pc,
+                    },
+                )?;
 
                 self.fpu.write(rd, result, width);
             }
@@ -605,14 +614,25 @@ impl Cpu {
                 let b = self.fpu.read(rs2, width);
                 let c = self.fpu.read(rs3, width);
 
-                let result = self.fpu.fused(a, b, c, rm, op, width);
+                let result = self.fpu.fused(a, b, c, rm, op, width).ok_or(
+                    CpuStepError::IllegalInstruction {
+                        instruction,
+                        pc: self.pc,
+                    },
+                )?;
 
                 self.fpu.write(rd, result, width);
             }
             Instruction::Sqrt { rd, rs1, rm, width } => {
                 let operand = self.fpu.read(rs1, width);
 
-                let result = self.fpu.sqrt(operand, rm, width);
+                let result =
+                    self.fpu
+                        .sqrt(operand, rm, width)
+                        .ok_or(CpuStepError::IllegalInstruction {
+                            instruction,
+                            pc: self.pc,
+                        })?;
 
                 self.fpu.write(rd, result, width);
             }
@@ -665,7 +685,12 @@ impl Cpu {
             } => {
                 let operand = self.register_file.read(rs1);
 
-                let result = self.fpu.float_from_int(operand, rm, op, width);
+                let result = self.fpu.float_from_int(operand, rm, op, width).ok_or(
+                    CpuStepError::IllegalInstruction {
+                        instruction,
+                        pc: self.pc,
+                    },
+                )?;
 
                 self.fpu.write(rd, result, width);
             }
@@ -678,7 +703,12 @@ impl Cpu {
             } => {
                 let operand = self.fpu.read(rs1, width);
 
-                let result = self.fpu.float_to_int(operand, rm, op, width);
+                let result = self.fpu.float_to_int(operand, rm, op, width).ok_or(
+                    CpuStepError::IllegalInstruction {
+                        instruction,
+                        pc: self.pc,
+                    },
+                )?;
 
                 self.register_file.write(rd, result);
             }
@@ -699,14 +729,24 @@ impl Cpu {
             Instruction::DoubleToSingle { rd, rs1, rm } => {
                 let operand = self.fpu.read(rs1, FloatSize::Double);
 
-                let result = self.fpu.double_to_single(operand, rm);
+                let result = self.fpu.double_to_single(operand, rm).ok_or(
+                    CpuStepError::IllegalInstruction {
+                        instruction,
+                        pc: self.pc,
+                    },
+                )?;
 
                 self.fpu.write(rd, result, FloatSize::Single);
             }
             Instruction::SingleToDouble { rd, rs1, rm } => {
                 let operand = self.fpu.read(rs1, FloatSize::Single);
 
-                let result = self.fpu.single_to_double(operand, rm);
+                let result = self.fpu.single_to_double(operand, rm).ok_or(
+                    CpuStepError::IllegalInstruction {
+                        instruction,
+                        pc: self.pc,
+                    },
+                )?;
 
                 self.fpu.write(rd, result, FloatSize::Double);
             }
