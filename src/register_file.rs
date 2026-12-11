@@ -7,8 +7,11 @@ impl RegisterFile {
     pub const ZERO: u8 = 0;
     pub const STACK_PTR: u8 = 2;
     pub const A0: u8 = 10;
+    #[allow(unused, reason = "Register not used yet")]
     pub const A1: u8 = 11;
+    #[allow(unused, reason = "Register not used yet")]
     pub const A2: u8 = 12;
+    #[allow(unused, reason = "Register not used yet")]
     pub const A3: u8 = 13;
     #[allow(unused, reason = "Register not used yet")]
     pub const A4: u8 = 14;

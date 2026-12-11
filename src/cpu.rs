@@ -1,8 +1,8 @@
 use crate::{
-    data_memory::{AddrError, DataMemory, SignExtend},
+    data_memory::{AddrError, DataMemory, DataSize, SignExtend},
     fpu::{FloatSize, Fpu},
     instruction_memory::{
-        AluOp, Condition, FetchError, Instruction, InstructionLoadError, InstructionMemory,
+        AluOp, AmoOp, Condition, FetchError, Instruction, InstructionLoadError, InstructionMemory,
         WordSize,
     },
     register_file::RegisterFile,
@@ -11,7 +11,7 @@ use crate::{
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 struct ReservationSet {
     addr: u64,
-    size: u64,
+    size: DataSize,
 }
 
 pub struct Cpu {
@@ -37,7 +37,7 @@ impl std::fmt::Display for CpuStepError {
                 write!(f, "instruction out of range at pc 0x{:x}", pc)
             }
             Self::InstructionMemory(FetchError::Misaligned { pc }) => {
-                write!(f, "misaliged instruction access at pc 0x{:x}", pc)
+                write!(f, "misaligned instruction access at pc 0x{:x}", pc)
             }
             Self::DataMemory(AddrError::OutOfRange { addr }) => {
                 write!(f, "memory out of range at address 0x{:x}", addr)
@@ -307,7 +307,7 @@ impl Cpu {
 
         // TODO: check e_flags, C extension sets it
 
-        let mut data_memory = DataMemory::new(ram_size);
+        let data_memory = DataMemory::new(ram_size);
         let mut code: &[u8] = &[];
         let mut code_virtual_address = 0;
 
@@ -379,14 +379,24 @@ impl Cpu {
             }
 
             if memory_size > 0 {
-                let dest = data_memory
-                    .bytes_mut(virtual_address, memory_size)
+                data_memory
+                    .write_bytes(virtual_address, segment_data)
                     .map_err(|_| CpuCreationError::OutOfRam {
                         current: ram_size,
                         required: virtual_address.saturating_add(memory_size as _),
                     })?;
-                dest[..segment_size].copy_from_slice(segment_data);
-                dest[segment_size..].fill(0);
+
+                let bss_size = memory_size - segment_size;
+
+                if bss_size > 0 {
+                    let bss_addr = virtual_address
+                        .checked_add(segment_size as _)
+                        .ok_or(CpuCreationError::InvalidElf)?;
+
+                    data_memory
+                        .zero_bytes(bss_addr, bss_size as _)
+                        .map_err(|_| CpuCreationError::InvalidElf)?;
+                }
             }
         }
 
@@ -419,227 +429,12 @@ impl Cpu {
 
         // https://jborza.com/post/2021-05-11-riscv-linux-syscalls
         match sys {
-            0 => {
-                let n = self.register_file.read(RegisterFile::A0) as libc::c_uint;
-                let ctx = {
-                    let addr = self.register_file.read(RegisterFile::A1);
-                    let raw = self.data_memory.raw_storage_mut::<libc::c_ulong>(addr)?;
-
-                    raw.as_mut_ptr().cast::<libc::c_ulong>()
-                };
-
-                #[allow(clippy::undocumented_unsafe_blocks)]
-                let result = unsafe { libc::syscall(libc::SYS_io_setup, n, ctx) };
-                self.register_file.write(RegisterFile::A0, result as _);
-
-                Ok(ExecutionResult::Continue)
-            }
-            1 => {
-                let ctx = self.register_file.read(RegisterFile::A0) as libc::c_ulong;
-
-                #[allow(clippy::undocumented_unsafe_blocks)]
-                let result = unsafe { libc::syscall(libc::SYS_io_destroy, ctx) };
-                self.register_file.write(RegisterFile::A0, result as _);
-
-                Ok(ExecutionResult::Continue)
-            }
-            56 => {
-                let dir_fd = self.register_file.read(RegisterFile::A0) as libc::c_int;
-                let filename = {
-                    let addr = self.register_file.read(RegisterFile::A1);
-                    let slice = self.data_memory.bytes_null_terminated(addr)?;
-
-                    // SAFETY: slice is null at the end
-                    unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(slice) }
-                };
-                let flags = self.register_file.read(RegisterFile::A2) as libc::c_int;
-                let mode = self.register_file.read(RegisterFile::A3) as libc::c_int;
-
-                #[allow(clippy::undocumented_unsafe_blocks)]
-                let fd = unsafe { libc::openat(dir_fd, filename.as_ptr(), flags, mode) };
-                self.register_file.write(RegisterFile::A0, fd as _);
-
-                Ok(ExecutionResult::Continue)
-            }
-            57 => {
-                let fd = self.register_file.read(RegisterFile::A0) as libc::c_int;
-
-                #[allow(clippy::undocumented_unsafe_blocks)]
-                let result = unsafe { libc::close(fd) };
-                self.register_file.write(RegisterFile::A0, result as _);
-
-                Ok(ExecutionResult::Continue)
-            }
-            59 => {
-                let pipes = {
-                    let addr = self.register_file.read(RegisterFile::A0);
-                    let raw = self.data_memory.raw_storage_mut::<[libc::c_int; 2]>(addr)?;
-
-                    raw.as_mut_ptr().cast()
-                };
-                let flags = self.register_file.read(RegisterFile::A1) as libc::c_int;
-
-                #[allow(clippy::undocumented_unsafe_blocks)]
-                let result = unsafe { libc::pipe2(pipes, flags) };
-                self.register_file.write(RegisterFile::A0, result as _);
-
-                Ok(ExecutionResult::Continue)
-            }
-            62 => {
-                let fd = self.register_file.read(RegisterFile::A0) as libc::c_int;
-                let offset = self.register_file.read(RegisterFile::A1) as libc::off_t;
-                let whence = self.register_file.read(RegisterFile::A2) as libc::c_int;
-
-                #[allow(clippy::undocumented_unsafe_blocks)]
-                let result = unsafe { libc::lseek(fd, offset, whence) };
-                self.register_file.write(RegisterFile::A0, result as _);
-
-                Ok(ExecutionResult::Continue)
-            }
-            63 => {
-                let fd = self.register_file.read(RegisterFile::A0) as libc::c_int;
-                let (buffer, len) = {
-                    let addr = self.register_file.read(RegisterFile::A1);
-                    let count = self.register_file.read(RegisterFile::A2) as usize;
-                    let memory = self.data_memory.bytes_mut(addr, count)?;
-
-                    (memory.as_mut_ptr().cast(), memory.len())
-                };
-
-                #[allow(clippy::undocumented_unsafe_blocks)]
-                let result = unsafe { libc::read(fd, buffer, len) };
-                self.register_file.write(RegisterFile::A0, result as _);
-
-                Ok(ExecutionResult::Continue)
-            }
-            64 => {
-                let fd = self.register_file.read(RegisterFile::A0) as libc::c_int;
-                let (buffer, len) = {
-                    let addr = self.register_file.read(RegisterFile::A1);
-                    let count = self.register_file.read(RegisterFile::A2) as usize;
-                    let memory = self.data_memory.bytes(addr, count)?;
-
-                    (memory.as_ptr().cast(), memory.len())
-                };
-
-                #[allow(clippy::undocumented_unsafe_blocks)]
-                let result = unsafe { libc::write(fd, buffer, len) };
-                self.register_file.write(RegisterFile::A0, result as _);
-
-                Ok(ExecutionResult::Continue)
-            }
-            93 | 94 => {
+            93 => {
                 let status_code = self.register_file.read(RegisterFile::A0) as i32;
 
                 Ok(ExecutionResult::Exit(status_code))
             }
-            172 => {
-                #[allow(clippy::undocumented_unsafe_blocks)]
-                let result = unsafe { libc::getpid() };
-                self.register_file.write(RegisterFile::A0, result as _);
 
-                Ok(ExecutionResult::Continue)
-            }
-            198 => {
-                let domain = self.register_file.read(RegisterFile::A0) as libc::c_int;
-                let ty = self.register_file.read(RegisterFile::A1) as libc::c_int;
-                let protocol = self.register_file.read(RegisterFile::A2) as libc::c_int;
-
-                #[allow(clippy::undocumented_unsafe_blocks)]
-                let result = unsafe { libc::socket(domain, ty, protocol) };
-                self.register_file.write(RegisterFile::A0, result as _);
-
-                Ok(ExecutionResult::Continue)
-            }
-            200 => {
-                let sockfd = self.register_file.read(RegisterFile::A0) as libc::c_int;
-                let sockaddr = {
-                    let addr = self.register_file.read(RegisterFile::A1);
-                    let raw = self.data_memory.raw_storage::<libc::sockaddr>(addr)?;
-
-                    raw.as_ptr().cast()
-                };
-                let addrlen = self.register_file.read(RegisterFile::A2) as libc::socklen_t;
-
-                #[allow(clippy::undocumented_unsafe_blocks)]
-                let result = unsafe { libc::bind(sockfd, sockaddr, addrlen) };
-                self.register_file.write(RegisterFile::A0, result as _);
-
-                Ok(ExecutionResult::Continue)
-            }
-            201 => {
-                let sockfd = self.register_file.read(RegisterFile::A0) as libc::c_int;
-                let backlog = self.register_file.read(RegisterFile::A1) as libc::c_int;
-
-                #[allow(clippy::undocumented_unsafe_blocks)]
-                let result = unsafe { libc::listen(sockfd, backlog) };
-                self.register_file.write(RegisterFile::A0, result as _);
-
-                Ok(ExecutionResult::Continue)
-            }
-            202 => {
-                let sockfd = self.register_file.read(RegisterFile::A0) as libc::c_int;
-                let addr_ptr = self.register_file.read(RegisterFile::A1);
-                let len_ptr = self.register_file.read(RegisterFile::A2);
-
-                let result = if addr_ptr == 0 {
-                    #[allow(clippy::undocumented_unsafe_blocks)]
-                    unsafe {
-                        libc::accept(sockfd, std::ptr::null_mut(), std::ptr::null_mut())
-                    }
-                } else {
-                    let len_bytes = self
-                        .data_memory
-                        .bytes(len_ptr, std::mem::size_of::<libc::socklen_t>())?;
-                    let mut len = libc::socklen_t::from_le_bytes(len_bytes.try_into().unwrap());
-
-                    // SAFETY: libc::sockaddr has a valid zeroed pattern
-                    let mut addr: libc::sockaddr = unsafe { std::mem::zeroed() };
-
-                    #[allow(clippy::undocumented_unsafe_blocks)]
-                    let result = unsafe { libc::accept(sockfd, &mut addr, &mut len) };
-
-                    if result >= 0 {
-                        let bytes = {
-                            let ptr = &raw const addr;
-                            let ptr = ptr.cast();
-
-                            // SAFETY: ptr is properly aligned, non-null, and `len` is the length of
-                            // the slice of data
-                            unsafe { std::slice::from_raw_parts(ptr, len as _) }
-                        };
-
-                        self.data_memory
-                            .bytes_mut(addr_ptr, len as _)?
-                            .copy_from_slice(bytes);
-                        self.data_memory
-                            .bytes_mut(len_ptr, std::mem::size_of::<libc::socklen_t>())?
-                            .copy_from_slice(&len.to_le_bytes());
-                    }
-
-                    result
-                };
-
-                self.register_file.write(RegisterFile::A0, result as _);
-
-                Ok(ExecutionResult::Continue)
-            }
-            203 => {
-                let sockfd = self.register_file.read(RegisterFile::A0) as libc::c_int;
-                let sockaddr = {
-                    let addr = self.register_file.read(RegisterFile::A1);
-                    let raw = self.data_memory.raw_storage::<libc::sockaddr>(addr)?;
-
-                    raw.as_ptr().cast()
-                };
-                let addrlen = self.register_file.read(RegisterFile::A2) as libc::socklen_t;
-
-                #[allow(clippy::undocumented_unsafe_blocks)]
-                let result = unsafe { libc::connect(sockfd, sockaddr, addrlen) };
-                self.register_file.write(RegisterFile::A0, result as _);
-
-                Ok(ExecutionResult::Continue)
-            }
             sys => Err(CpuStepError::UnsupportedSyscall(sys)),
         }
     }
@@ -930,33 +725,84 @@ impl Cpu {
 
                 self.register_file.write(rd, result);
             }
-            Instruction::LoadReserved { rd, rs1, size } => {
+            Instruction::LoadReserved {
+                rd,
+                rs1,
+                size,
+                ordering,
+            } => {
                 let addr = self.register_file.read(rs1);
+                let data = self.data_memory.atomic_read(addr, size, ordering)?;
 
-                self.reservation_set = Some(ReservationSet {
-                    addr,
-                    size: size as _,
-                });
-
-                let data = self.data_memory.read(addr, size, SignExtend::Msb)?;
+                self.reservation_set = Some(ReservationSet { addr, size });
 
                 self.register_file.write(rd, data);
             }
-            Instruction::StoreConditional { rd, rs1, rs2, size } => {
+            Instruction::StoreConditional {
+                rd,
+                rs1,
+                rs2,
+                size,
+                ordering,
+            } => {
                 let addr = self.register_file.read(rs1);
                 let value = self.register_file.read(rs2);
 
-                let new_reservation = ReservationSet {
-                    addr,
-                    size: size as _,
-                };
+                let new_reservation = ReservationSet { addr, size };
 
                 if self.reservation_set.take() == Some(new_reservation) {
-                    self.data_memory.write(addr, value, size)?;
+                    self.data_memory.atomic_write(addr, value, size, ordering)?;
                     self.register_file.write(rd, 0);
                 } else {
                     self.register_file.write(rd, 1);
                 }
+            }
+            Instruction::Atomic {
+                rd,
+                rs1,
+                rs2,
+                width,
+                ordering,
+                op,
+            } => {
+                let addr = self.register_file.read(rs1);
+                let rhs = self.register_file.read(rs2);
+                let size = match width {
+                    WordSize::Single => DataSize::Word,
+                    WordSize::Double => DataSize::DoubleWord,
+                };
+
+                let old = self
+                    .data_memory
+                    .atomic_rmw(addr, size, ordering, |old| match op {
+                        AmoOp::Swap => rhs,
+                        AmoOp::Add => old.wrapping_add(rhs),
+                        AmoOp::Xor => old ^ rhs,
+                        AmoOp::And => old & rhs,
+                        AmoOp::Or => old | rhs,
+                        AmoOp::Min => match width {
+                            WordSize::Single => (old as i32).min(rhs as i32) as u64,
+                            WordSize::Double => {
+                                old.cast_signed().min(rhs.cast_signed()).cast_unsigned()
+                            }
+                        },
+                        AmoOp::Max => match width {
+                            WordSize::Single => (old as i32).max(rhs as i32) as u64,
+                            WordSize::Double => {
+                                old.cast_signed().max(rhs.cast_signed()).cast_unsigned()
+                            }
+                        },
+                        AmoOp::MinU => match width {
+                            WordSize::Single => (old as u32).min(rhs as u32) as u64,
+                            WordSize::Double => old.min(rhs),
+                        },
+                        AmoOp::MaxU => match width {
+                            WordSize::Single => (old as u32).max(rhs as u32) as u64,
+                            WordSize::Double => old.max(rhs),
+                        },
+                    })?;
+
+                self.register_file.write(rd, old);
             }
         }
 
@@ -989,8 +835,6 @@ impl Cpu {
 
 #[cfg(test)]
 mod test {
-    use std::os::fd::AsRawFd;
-
     use super::*;
     use crate::data_memory::*;
     // https://luplab.gitlab.io/rvcodecjs/#q=ld&abi=false&isa=AUTO
@@ -1108,34 +952,6 @@ mod test {
     }
 
     #[test]
-    fn file_write() {
-        use std::io::Write;
-
-        let program = [
-            0x03f00893, // addi a7, x0, 63
-            0x00000593, // addi, a1, x0, 0
-            0x00500613, // addi a2, x0, 5
-            0x00000073, // ecall
-        ];
-        let s = b"hello";
-
-        let (reader, mut writer) = std::io::pipe().unwrap();
-        writer.write_all(s).unwrap();
-
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        // addi a0, x0, <fd>
-        cpu.register_file
-            .write(RegisterFile::A0, reader.as_raw_fd() as _);
-        cpu.run_test(program.len()).unwrap();
-
-        let read_count = cpu.register_file.read(RegisterFile::A0);
-        assert_eq!(read_count, s.len() as _);
-
-        let mem = cpu.data_memory.bytes(0, s.len()).unwrap();
-        assert_eq!(mem, b"hello");
-    }
-
-    #[test]
     fn cpu_creation_and_stack_init() {
         // ram_size must be a multiple of 16
         assert!(matches!(
@@ -1243,63 +1059,6 @@ mod test {
 
         assert_eq!(cpu.register_file.read(2), (-128i64).cast_unsigned());
         assert_eq!(cpu.register_file.read(3), 0x80);
-    }
-
-    #[test]
-    fn ebreak_and_unsupported_syscall() {
-        let bp_program = [0x00100073]; // ebreak
-        let mut cpu = Cpu::new(&bp_program, 0, 0, 1 << 12).unwrap();
-        assert_eq!(cpu.run().unwrap(), ExecutionResult::Breakpoint);
-
-        let bad_sys_program = [
-            0x3e700893, // addi a7, x0, 999
-            0x00000073, // ecall
-        ];
-        let mut cpu = Cpu::new(&bad_sys_program, 0, 0, 1 << 12).unwrap();
-        assert_eq!(
-            cpu.run().unwrap_err(),
-            CpuStepError::UnsupportedSyscall(999)
-        );
-    }
-
-    #[test]
-    fn syscalls_write_and_getpid() {
-        use std::io::Read;
-
-        let write_program = [
-            0x04000893, // addi a7, x0, 64 (write)
-            0x00000593, // addi a1, x0, 0 (buf = 0)
-            0x00500613, // addi a2, x0, 5 (count = 5)
-            0x00000073, // ecall
-        ];
-
-        let (mut reader, writer) = std::io::pipe().unwrap();
-        let mut cpu = Cpu::new(&write_program, 0, 0, 1 << 12).unwrap();
-        cpu.data_memory
-            .bytes_mut(0, 5)
-            .unwrap()
-            .copy_from_slice(b"world");
-        cpu.register_file
-            .write(RegisterFile::A0, writer.as_raw_fd() as _);
-
-        cpu.run_test(write_program.len()).unwrap();
-        drop(writer);
-
-        assert_eq!(cpu.register_file.read(RegisterFile::A0), 5);
-        let mut out = [0u8; 5];
-        reader.read_exact(&mut out).unwrap();
-        assert_eq!(&out, b"world");
-
-        let pid_program = [
-            0x0ac00893, // addi a7, x0, 172 (getpid)
-            0x00000073, // ecall
-        ];
-        let mut cpu = Cpu::new(&pid_program, 0, 0, 1 << 12).unwrap();
-        cpu.run_test(pid_program.len()).unwrap();
-        assert_eq!(
-            cpu.register_file.read(RegisterFile::A0),
-            std::process::id() as u64
-        );
     }
 
     #[test]

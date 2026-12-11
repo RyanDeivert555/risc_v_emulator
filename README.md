@@ -9,7 +9,9 @@
 - [ ] A
 - [ ] C
 - [ ] Zicsr
+- [ ] Linux syscalls
+- [ ] Dynamic linking
 
-Can emulate statically linked, freestanding flat or ELF binaries (dynamic linking will be implemented in the far future, way out of scope right now)
+Can emulate statically linked, freestanding flat or ELF binaries
 
 Usage: `cargo run -- <bin>`

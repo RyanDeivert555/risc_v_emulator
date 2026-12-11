@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[repr(usize)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -21,35 +21,16 @@ pub enum AddrError {
     OutOfRange { addr: u64 },
 }
 
-fn range(
-    addr: u64,
-    count: usize,
-    data_size: usize,
-    data_align: usize,
-) -> Result<Range<usize>, AddrError> {
-    let start = usize::try_from(addr).map_err(|_| AddrError::OutOfRange { addr })?;
-
-    if !start.is_multiple_of(data_align) {
-        return Err(AddrError::Misaligned {
-            addr,
-            proper_align: data_align,
-        });
-    }
-
-    let len = count
-        .checked_mul(data_size)
-        .ok_or(AddrError::OutOfRange { addr })?;
-    let end = start
-        .checked_add(len)
-        .ok_or(AddrError::OutOfRange { addr })?;
-
-    Ok(start..end)
+struct AlignedSlot {
+    index: usize,
+    shift: u8,
+    mask: u64,
 }
 
 #[derive(Debug)]
 pub struct DataMemory {
-    // We need the memory to have a higher alignment
-    ram: Box<[u64]>,
+    // We need the memory to have a higher alignment, and atomics for future threading
+    ram: Box<[AtomicU64]>,
 }
 
 impl DataMemory {
@@ -57,50 +38,51 @@ impl DataMemory {
         let count = (ram_size as usize).div_ceil(std::mem::size_of::<u64>());
 
         Self {
-            ram: vec![0; count].into_boxed_slice(),
+            ram: (0..count).map(|_| AtomicU64::default()).collect(),
         }
     }
 
-    fn as_bytes(&self) -> &[u8] {
-        let ptr = self.ram.as_ptr().cast();
-        let len = self.ram.len() * std::mem::size_of::<u64>();
+    fn aligned_slot(&self, addr: u64, size: DataSize) -> Result<AlignedSlot, AddrError> {
+        if !addr.is_multiple_of(size as _) {
+            return Err(AddrError::Misaligned {
+                addr,
+                proper_align: size as _,
+            });
+        }
 
-        // SAFETY: ptr is properly aligned, non-null, and has the correct length
-        unsafe { std::slice::from_raw_parts(ptr, len) }
+        let index = addr as usize / 8;
+        if index >= self.ram.len() {
+            return Err(AddrError::OutOfRange { addr });
+        }
+
+        let shift = ((addr % 8) * 8) as u8;
+
+        let mask = match size {
+            DataSize::Byte => 0xff,
+            DataSize::HalfWord => 0xffff,
+            DataSize::Word => 0xffff_ffff,
+            DataSize::DoubleWord => 0xffff_ffff_ffff_ffff,
+        };
+
+        Ok(AlignedSlot { index, shift, mask })
     }
 
-    fn as_bytes_mut(&mut self) -> &mut [u8] {
-        let ptr = self.ram.as_mut_ptr().cast();
-        let len = self.ram.len() * std::mem::size_of::<u64>();
-
-        // SAFETY: ptr is properly aligned, non-null, mutable, and has the correct length
-        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
-    }
-
-    fn range_null_terminated(&self, addr: u64) -> Result<Range<usize>, AddrError> {
-        let start = usize::try_from(addr).map_err(|_| AddrError::OutOfRange { addr })?;
-        let tail = self
-            .as_bytes()
-            .get(start..)
-            .ok_or(AddrError::OutOfRange { addr })?;
-        let pos = tail
-            .iter()
-            .position(|&c| c == 0)
+    fn check_range(&self, addr: u64, len: u64) -> Result<(), AddrError> {
+        let byte_len = (self.ram.len() * std::mem::size_of::<u64>()) as u64;
+        let end = addr
+            .checked_add(len as _)
             .ok_or(AddrError::OutOfRange { addr })?;
 
-        Ok(start..start + pos + 1)
+        if end > byte_len {
+            Err(AddrError::OutOfRange { addr })
+        } else {
+            Ok(())
+        }
     }
 
     pub fn read(&self, addr: u64, size: DataSize, extend: SignExtend) -> Result<u64, AddrError> {
-        let range = range(addr, 1, size as _, size as _)?;
-
-        let src = self
-            .as_bytes()
-            .get(range)
-            .ok_or(AddrError::OutOfRange { addr })?;
-        let mut buffer = [0u8; 8];
-        buffer[0..src.len()].copy_from_slice(src);
-        let raw = u64::from_le_bytes(buffer);
+        let slot = self.aligned_slot(addr, size)?;
+        let raw = (self.ram[slot.index].load(Ordering::Relaxed) >> slot.shift) & slot.mask;
 
         Ok(match extend {
             SignExtend::Zero => raw,
@@ -112,61 +94,173 @@ impl DataMemory {
         })
     }
 
-    pub fn write(&mut self, addr: u64, data: u64, size: DataSize) -> Result<(), AddrError> {
-        let range = range(addr, 1, size as _, size as _)?;
-
-        let dest = self
-            .as_bytes_mut()
-            .get_mut(range)
-            .ok_or(AddrError::OutOfRange { addr })?;
-        let src = &data.to_le_bytes()[0..size as usize];
-        dest.copy_from_slice(src);
+    pub fn write(&self, addr: u64, data: u64, size: DataSize) -> Result<(), AddrError> {
+        let slot = self.aligned_slot(addr, size)?;
+        match size {
+            // No need for any shifting with double words
+            DataSize::DoubleWord => self.ram[slot.index].store(data, Ordering::Relaxed),
+            _ => {
+                self.ram[slot.index].update(Ordering::Relaxed, Ordering::Relaxed, |raw| {
+                    (raw & !(slot.mask << slot.shift)) | ((data & slot.mask) << slot.shift)
+                });
+            }
+        }
 
         Ok(())
     }
 
-    pub fn bytes(&self, addr: u64, size: usize) -> Result<&[u8], AddrError> {
-        let range = range(addr, size, DataSize::Byte as _, 1)?;
+    pub fn write_bytes(&self, addr: u64, src: &[u8]) -> Result<(), AddrError> {
+        self.check_range(addr, src.len() as _)?;
 
-        self.as_bytes()
-            .get(range)
-            .ok_or(AddrError::OutOfRange { addr })
+        let mut done = 0;
+        while done < src.len() {
+            let cur = addr + done as u64;
+            let index = (cur / 8) as usize;
+            let byte_offset = (cur % 8) as usize;
+            let take = (src.len() - done).min(8 - byte_offset);
+
+            if take == 8 {
+                let word = u64::from_le_bytes(src[done..done + 8].try_into().unwrap());
+                self.ram[index].store(word, Ordering::Relaxed);
+            } else {
+                self.ram[index].update(Ordering::Relaxed, Ordering::Relaxed, |raw| {
+                    let mut bytes = raw.to_le_bytes();
+                    bytes[byte_offset..byte_offset + take].copy_from_slice(&src[done..done + take]);
+                    u64::from_le_bytes(bytes)
+                });
+            }
+
+            done += take;
+        }
+
+        Ok(())
     }
 
-    pub fn bytes_mut(&mut self, addr: u64, size: usize) -> Result<&mut [u8], AddrError> {
-        let range = range(addr, size, DataSize::Byte as _, 1)?;
+    pub fn zero_bytes(&self, addr: u64, len: u64) -> Result<(), AddrError> {
+        self.check_range(addr, len)?;
 
-        self.as_bytes_mut()
-            .get_mut(range)
-            .ok_or(AddrError::OutOfRange { addr })
+        let mut done = 0;
+        while done < len {
+            let cur = addr + done;
+            let index = (cur / 8) as usize;
+            let byte_offset = (cur % 8) as usize;
+            let take = (len - done).min(8 - byte_offset as u64) as usize;
+
+            if take == 8 {
+                self.ram[index].store(0, Ordering::Relaxed);
+            } else {
+                self.ram[index].update(Ordering::Relaxed, Ordering::Relaxed, |raw| {
+                    let mut bytes = raw.to_le_bytes();
+                    bytes[byte_offset..byte_offset + take].fill(0);
+                    u64::from_le_bytes(bytes)
+                });
+            }
+
+            done += take as u64;
+        }
+
+        Ok(())
     }
 
-    pub fn bytes_null_terminated(&self, addr: u64) -> Result<&[u8], AddrError> {
-        let range = self.range_null_terminated(addr)?;
+    #[allow(unused, reason = "will be used for syscalls")]
+    pub fn read_into(&self, addr: u64, dest: &mut [u8]) -> Result<(), AddrError> {
+        self.check_range(addr, dest.len() as _)?;
 
-        self.as_bytes()
-            .get(range)
-            .ok_or(AddrError::OutOfRange { addr })
+        let mut done = 0;
+        while done < dest.len() {
+            let cur = addr + done as u64;
+            let index = (cur / 8) as usize;
+            let byte_offset = (cur % 8) as usize;
+            let take = (dest.len() - done).min(8 - byte_offset);
+
+            let bytes = self.ram[index].load(Ordering::Relaxed).to_le_bytes();
+            dest[done..done + take].copy_from_slice(&bytes[byte_offset..byte_offset + take]);
+            done += take;
+        }
+
+        Ok(())
     }
 
-    pub fn raw_storage<T>(&self, addr: u64) -> Result<&[u8], AddrError> {
-        let data_size = std::mem::size_of::<T>();
-        let align = std::mem::align_of::<T>();
-        let range = range(addr, 1, data_size, align)?;
+    pub fn atomic_read(
+        &self,
+        addr: u64,
+        size: DataSize,
+        ordering: Ordering,
+    ) -> Result<u64, AddrError> {
+        let slot = self.aligned_slot(addr, size)?;
 
-        self.as_bytes()
-            .get(range)
-            .ok_or(AddrError::OutOfRange { addr })
+        let ordering = match ordering {
+            Ordering::Release => Ordering::Relaxed,
+            Ordering::AcqRel => Ordering::Acquire,
+            other => other,
+        };
+
+        let raw = (self.ram[slot.index].load(ordering) >> slot.shift) & slot.mask;
+
+        // LR always sign extends
+        Ok(match size {
+            DataSize::Word => raw as u32 as i32 as i64 as u64,
+            DataSize::DoubleWord => raw,
+            _ => unreachable!(),
+        })
     }
 
-    pub fn raw_storage_mut<T>(&mut self, addr: u64) -> Result<&mut [u8], AddrError> {
-        let data_size = std::mem::size_of::<T>();
-        let align = std::mem::align_of::<T>();
-        let range = range(addr, 1, data_size, align)?;
+    pub fn atomic_write(
+        &self,
+        addr: u64,
+        data: u64,
+        size: DataSize,
+        ordering: Ordering,
+    ) -> Result<(), AddrError> {
+        let slot = self.aligned_slot(addr, size)?;
 
-        self.as_bytes_mut()
-            .get_mut(range)
-            .ok_or(AddrError::OutOfRange { addr })
+        let ordering = match ordering {
+            Ordering::Acquire => Ordering::Relaxed,
+            Ordering::AcqRel => Ordering::Release,
+            other => other,
+        };
+
+        match size {
+            DataSize::DoubleWord => self.ram[slot.index].store(data, ordering),
+            DataSize::Word => {
+                self.ram[slot.index].update(ordering, Ordering::Relaxed, |raw| {
+                    (raw & !(slot.mask << slot.shift)) | ((data & slot.mask) << slot.shift)
+                });
+            }
+            _ => unreachable!(),
+        }
+
+        Ok(())
+    }
+
+    pub fn atomic_rmw(
+        &self,
+        addr: u64,
+        size: DataSize,
+        ordering: Ordering,
+        mut op: impl FnMut(u64) -> u64,
+    ) -> Result<u64, AddrError> {
+        let slot = self.aligned_slot(addr, size)?;
+        let fetch_order = match ordering {
+            Ordering::Release => Ordering::Relaxed,
+            Ordering::AcqRel => Ordering::Acquire,
+            other => other,
+        };
+
+        let prev_word = self.ram[slot.index].update(ordering, fetch_order, |raw| {
+            let old = (raw >> slot.shift) & slot.mask;
+            let new = op(old) & slot.mask;
+
+            (raw & !(slot.mask << slot.shift)) | (new << slot.shift)
+        });
+
+        let old = (prev_word >> slot.shift) & slot.mask;
+
+        Ok(match size {
+            DataSize::Word => (old as i32 as i64).cast_unsigned(),
+            DataSize::DoubleWord => old,
+            _ => unreachable!(),
+        })
     }
 }
 
@@ -176,7 +270,7 @@ mod test {
 
     #[test]
     fn zero_extend() -> Result<(), AddrError> {
-        let mut dm = DataMemory::new(1 << 12);
+        let dm = DataMemory::new(1 << 12);
 
         dm.write(0, 0xffff_ffff_ffff_ffff, DataSize::Byte)?;
         let value = dm.read(0, DataSize::Byte, SignExtend::Zero)?;
@@ -203,7 +297,7 @@ mod test {
 
     #[test]
     fn sign_extend() -> Result<(), AddrError> {
-        let mut dm = DataMemory::new(1 << 12);
+        let dm = DataMemory::new(1 << 12);
 
         dm.write(0, 0x80, DataSize::Byte)?;
         let value = dm.read(0, DataSize::Byte, SignExtend::Msb)?;
@@ -230,7 +324,7 @@ mod test {
 
     #[test]
     fn reinterpret() -> Result<(), AddrError> {
-        let mut dm = DataMemory::new(1 << 12);
+        let dm = DataMemory::new(1 << 12);
 
         dm.write(0, 1, DataSize::Byte)?;
         dm.write(1, 1, DataSize::Byte)?;
@@ -253,54 +347,8 @@ mod test {
     }
 
     #[test]
-    fn slicing() {
-        let mut dm = DataMemory::new(1 << 12);
-        {
-            let mem = dm.bytes_mut(0, 10).unwrap();
-            mem.fill(1);
-        }
-
-        let mem = dm.bytes(0, 10).unwrap();
-        assert_eq!(mem, &[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
-    }
-
-    #[test]
-    fn raw_storage() {
-        #[repr(C)]
-        #[derive(Copy, Clone, Debug)]
-        struct Thing {
-            x: i32,
-            y: i32,
-            z: i32,
-        }
-
-        let thing = Thing { x: 1, y: 2, z: 3 };
-        let mut dm = DataMemory::new(1 << 12);
-        {
-            let mem = dm.raw_storage_mut::<Thing>(0).unwrap();
-            let bytes = {
-                let ptr = &raw const thing;
-                let ptr = ptr.cast();
-
-                unsafe { std::slice::from_raw_parts(ptr, std::mem::size_of::<Thing>()) }
-            };
-
-            mem.copy_from_slice(bytes);
-        }
-
-        let raw = dm.raw_storage::<Thing>(0).unwrap();
-        let ptr = raw.as_ptr().cast::<Thing>();
-        // SAFETY: ptr is properly aligned, points to valid object
-        let thing = unsafe { *ptr };
-
-        assert_eq!(thing.x, 1);
-        assert_eq!(thing.y, 2);
-        assert_eq!(thing.z, 3);
-    }
-
-    #[test]
     fn alignment_errors() {
-        let mut dm = DataMemory::new(1 << 12);
+        let dm = DataMemory::new(1 << 12);
 
         // HalfWord requires 2-byte alignment
         assert_eq!(
@@ -357,27 +405,11 @@ mod test {
             dm.write(8, 0x1234_5678_9abc_def0, DataSize::DoubleWord)
                 .is_ok()
         );
-
-        // raw_storage enforces T's alignment
-        assert_eq!(
-            dm.raw_storage::<u32>(2).unwrap_err(),
-            AddrError::Misaligned {
-                addr: 2,
-                proper_align: 4
-            }
-        );
-        assert_eq!(
-            dm.raw_storage_mut::<u64>(4).unwrap_err(),
-            AddrError::Misaligned {
-                addr: 4,
-                proper_align: 8
-            }
-        );
     }
 
     #[test]
     fn bounds_and_overflow() {
-        let mut dm = DataMemory::new(16);
+        let dm = DataMemory::new(16);
 
         // Last valid address for each width
         assert!(dm.write(15, 0xaa, DataSize::Byte).is_ok());
@@ -415,29 +447,11 @@ mod test {
             dm.read(u64::MAX - 3, DataSize::Word, SignExtend::Zero),
             Err(AddrError::OutOfRange { addr: u64::MAX - 3 })
         );
-
-        // Slice and raw_storage out-of-range checks
-        assert_eq!(
-            dm.bytes(12, 5).unwrap_err(),
-            AddrError::OutOfRange { addr: 12 }
-        );
-        assert_eq!(
-            dm.bytes_mut(16, 1).unwrap_err(),
-            AddrError::OutOfRange { addr: 16 }
-        );
-        assert_eq!(
-            dm.raw_storage::<u64>(16).unwrap_err(),
-            AddrError::OutOfRange { addr: 16 }
-        );
-        assert_eq!(
-            dm.raw_storage_mut::<u64>(16).unwrap_err(),
-            AddrError::OutOfRange { addr: 16 }
-        );
     }
 
     #[test]
     fn sign_extend_boundaries() -> Result<(), AddrError> {
-        let mut dm = DataMemory::new(1 << 12);
+        let dm = DataMemory::new(1 << 12);
 
         // Positive MSB=0 values must not be sign-extended
         dm.write(0, 0x7f, DataSize::Byte)?;
@@ -466,28 +480,251 @@ mod test {
     }
 
     #[test]
-    fn null_terminated_strings() -> Result<(), AddrError> {
-        let mut dm = DataMemory::new(16);
+    fn write_bytes_and_read_into_multislot() -> Result<(), AddrError> {
+        let dm = DataMemory::new(32);
 
-        // Empty C-string at offset 0
-        assert_eq!(dm.bytes_null_terminated(0)?, b"\0");
+        // Fill all 32 bytes with a sentinel so untouched neighbors are obvious
+        dm.write_bytes(0, &[0xaa; 32])?;
 
-        // String embedded in memory (includes trailing null byte)
-        dm.bytes_mut(4, 8)?.copy_from_slice(b"risc-v\0!");
-        assert_eq!(dm.bytes_null_terminated(4)?, b"risc-v\0");
+        // 15 bytes starting at addr 5 spans:
+        // - slot 0: bytes 5..8 (partial)
+        // - slot 1: bytes 8..16 (full)
+        // - slot 2: bytes 16..20 (partial)
+        let payload: [u8; 15] = std::array::from_fn(|i| (i as u8) + 1);
+        dm.write_bytes(5, &payload)?;
 
-        // Start address out of bounds
+        // Read back the exact unaligned span
+        let mut out = [0u8; 15];
+        dm.read_into(5, &mut out)?;
+        assert_eq!(out, payload);
+
+        // Verify the full middle slot matches little-endian scalar read
+        let expected_mid = u64::from_le_bytes(payload[3..11].try_into().unwrap());
         assert_eq!(
-            dm.bytes_null_terminated(16).unwrap_err(),
-            AddrError::OutOfRange { addr: 16 }
+            dm.read(8, DataSize::DoubleWord, SignExtend::Zero)?,
+            expected_mid
         );
 
-        // No null terminator present before end of RAM
-        dm.bytes_mut(0, 16)?.fill(b'a');
+        // Verify bytes before (0..5) and after (20..32) were not clobbered
+        let mut before = [0u8; 5];
+        dm.read_into(0, &mut before)?;
+        assert_eq!(before, [0xaa; 5]);
+
+        let mut after = [0u8; 12];
+        dm.read_into(20, &mut after)?;
+        assert_eq!(after, [0xaa; 12]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn write_bytes_single_partial_slot() -> Result<(), AddrError> {
+        let dm = DataMemory::new(16);
+        dm.write(0, 0x1122_3344_5566_7788, DataSize::DoubleWord)?;
+
+        // Overwrite only bytes 2..5 inside slot 0
+        dm.write_bytes(2, &[0xaa, 0xbb, 0xcc])?;
+
         assert_eq!(
-            dm.bytes_null_terminated(0).unwrap_err(),
-            AddrError::OutOfRange { addr: 0 }
+            dm.read(0, DataSize::DoubleWord, SignExtend::Zero)?,
+            0x1122_33cc_bbaa_7788
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn zero_bytes_preserves_neighbors() -> Result<(), AddrError> {
+        let dm = DataMemory::new(32);
+        dm.write_bytes(0, &[0xff; 32])?;
+
+        // Multi-slot unaligned zero (slots 0, 1, 2)
+        dm.zero_bytes(5, 15)?;
+
+        let mut full = [0u8; 32];
+        dm.read_into(0, &mut full)?;
+        assert_eq!(&full[..5], &[0xff; 5]);
+        assert_eq!(&full[5..20], &[0x00; 15]);
+        assert_eq!(&full[20..], &[0xff; 12]);
+
+        // Single partial slot inside slot 3 (bytes 26..29)
+        dm.zero_bytes(26, 3)?;
+        dm.read_into(24, &mut full[..8])?;
+        assert_eq!(
+            &full[..8],
+            &[0xff, 0xff, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff]
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_ops_empty_bounds_and_no_partial_mutation() -> Result<(), AddrError> {
+        let dm = DataMemory::new(16);
+        dm.write_bytes(0, &[0x55; 16])?;
+
+        // Empty operations at valid boundaries succeed
+        assert!(dm.write_bytes(0, &[]).is_ok());
+        assert!(dm.write_bytes(16, &[]).is_ok());
+        assert!(dm.zero_bytes(16, 0).is_ok());
+        assert!(dm.read_into(16, &mut []).is_ok());
+
+        // Past the end fails even for length 0
+        assert_eq!(
+            dm.write_bytes(17, &[]),
+            Err(AddrError::OutOfRange { addr: 17 })
+        );
+        assert_eq!(
+            dm.zero_bytes(17, 0),
+            Err(AddrError::OutOfRange { addr: 17 })
+        );
+        assert_eq!(
+            dm.read_into(17, &mut []),
+            Err(AddrError::OutOfRange { addr: 17 })
+        );
+
+        // Spanning past the end must fail without partially mutating RAM
+        assert_eq!(
+            dm.write_bytes(14, &[1, 2, 3, 4]),
+            Err(AddrError::OutOfRange { addr: 14 })
+        );
+        assert_eq!(
+            dm.zero_bytes(14, 4),
+            Err(AddrError::OutOfRange { addr: 14 })
+        );
+
+        let mut check = [0u8; 16];
+        dm.read_into(0, &mut check)?;
+        assert_eq!(check, [0x55; 16]);
+
+        // Address overflow
+        assert_eq!(
+            dm.write_bytes(u64::MAX - 1, &[1, 2, 3]),
+            Err(AddrError::OutOfRange { addr: u64::MAX - 1 })
+        );
+        assert_eq!(
+            dm.zero_bytes(u64::MAX - 1, 3),
+            Err(AddrError::OutOfRange { addr: u64::MAX - 1 })
+        );
+        let mut buf = [0u8; 3];
+        assert_eq!(
+            dm.read_into(u64::MAX - 1, &mut buf),
+            Err(AddrError::OutOfRange { addr: u64::MAX - 1 })
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_read_and_write_semantics() -> Result<(), AddrError> {
+        let dm = DataMemory::new(32);
+
+        // Two 32-bit words sharing slot 0 must not interfere, and upper 32 bits of data are ignored
+        dm.atomic_write(0, 0xdead_beef_8000_0001, DataSize::Word, Ordering::Release)?;
+        dm.atomic_write(4, 0xcafe_babe_7fff_fffe, DataSize::Word, Ordering::SeqCst)?;
+
+        // RV64 lr.w sign-extends bit 31 to 64 bits
+        assert_eq!(
+            dm.atomic_read(0, DataSize::Word, Ordering::Acquire)?,
+            0xffff_ffff_8000_0001
+        );
+        assert_eq!(
+            dm.atomic_read(4, DataSize::Word, Ordering::Acquire)?,
+            0x0000_0000_7fff_fffe
+        );
+
+        // DoubleWord roundtrip
+        dm.atomic_write(
+            8,
+            0x0123_4567_89ab_cdef,
+            DataSize::DoubleWord,
+            Ordering::SeqCst,
+        )?;
+        assert_eq!(
+            dm.atomic_read(8, DataSize::DoubleWord, Ordering::SeqCst)?,
+            0x0123_4567_89ab_cdef
+        );
+
+        // Every Rust Ordering variant must normalize cleanly without panicking
+        let all_orderings = [
+            Ordering::Relaxed,
+            Ordering::Acquire,
+            Ordering::Release,
+            Ordering::AcqRel,
+            Ordering::SeqCst,
+        ];
+        for ord in all_orderings {
+            dm.atomic_write(16, 0x1234_5678, DataSize::Word, ord)?;
+            assert_eq!(dm.atomic_read(16, DataSize::Word, ord)?, 0x1234_5678);
+
+            dm.atomic_write(24, 0xfeed_face_dead_beef, DataSize::DoubleWord, ord)?;
+            assert_eq!(
+                dm.atomic_read(24, DataSize::DoubleWord, ord)?,
+                0xfeed_face_dead_beef
+            );
+        }
+
+        // Alignment and bounds errors
+        assert_eq!(
+            dm.atomic_read(2, DataSize::Word, Ordering::Acquire),
+            Err(AddrError::Misaligned {
+                addr: 2,
+                proper_align: 4
+            })
+        );
+        assert_eq!(
+            dm.atomic_write(4, 0, DataSize::DoubleWord, Ordering::Release),
+            Err(AddrError::Misaligned {
+                addr: 4,
+                proper_align: 8
+            })
+        );
+        assert_eq!(
+            dm.atomic_read(32, DataSize::Word, Ordering::Acquire),
+            Err(AddrError::OutOfRange { addr: 32 })
+        );
+        assert_eq!(
+            dm.atomic_write(32, 0, DataSize::DoubleWord, Ordering::Release),
+            Err(AddrError::OutOfRange { addr: 32 })
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_adjacent_writes_no_lost_updates() -> Result<(), AddrError> {
+        let dm = DataMemory::new(16);
+        // Miri can't handle 20k
+        let iters: u32 = if cfg!(miri) { 50 } else { 20_000 };
+
+        std::thread::scope(|s| {
+            // Thread A and Thread B hammer opposite halves of slot 0 (bytes 0..4 vs 4..8)
+            // and opposite partial ranges of slot 1 (bytes 8..11 vs 12..15)
+            s.spawn(|| {
+                for i in 1..=iters {
+                    dm.write(0, i as u64, DataSize::Word).unwrap();
+                    dm.write_bytes(8, &(i.to_le_bytes()[..3])).unwrap();
+                }
+            });
+            s.spawn(|| {
+                for i in 1..=iters {
+                    dm.atomic_write(4, i as u64, DataSize::Word, Ordering::Release)
+                        .unwrap();
+                    dm.write_bytes(12, &(i.to_le_bytes()[..3])).unwrap();
+                }
+            });
+        });
+
+        assert_eq!(dm.read(0, DataSize::Word, SignExtend::Zero)?, iters as u64);
+        assert_eq!(dm.read(4, DataSize::Word, SignExtend::Zero)?, iters as u64);
+
+        let expected_tail = &iters.to_le_bytes()[..3];
+        let mut left = [0u8; 3];
+        let mut right = [0u8; 3];
+        dm.read_into(8, &mut left)?;
+        dm.read_into(12, &mut right)?;
+        assert_eq!(left, expected_tail);
+        assert_eq!(right, expected_tail);
 
         Ok(())
     }

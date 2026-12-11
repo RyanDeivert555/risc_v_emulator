@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use crate::{
     data_memory::{DataSize, SignExtend},
     fpu::{FloatSize, RoundingMode},
@@ -33,6 +35,19 @@ pub enum AluOp {
     Sra,
     Slt,
     Sltu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmoOp {
+    Swap,
+    Add,
+    Xor,
+    And,
+    Or,
+    Min,
+    Max,
+    MinU,
+    MaxU,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -246,17 +261,27 @@ pub enum Instruction {
         rd: u8,
         rs1: u8,
         size: DataSize,
+        ordering: Ordering,
     },
     StoreConditional {
         rd: u8,
         rs1: u8,
         rs2: u8,
         size: DataSize,
+        ordering: Ordering,
+    },
+    Atomic {
+        rd: u8,
+        rs1: u8,
+        rs2: u8,
+        width: WordSize,
+        ordering: Ordering,
+        op: AmoOp,
     },
 }
 
 fn bits(value: u32, start: u32, end: u32) -> u32 {
-    let mask = ((1 << (end - start)) - 1) as u32;
+    let mask = (1u32 << (end - start)) - 1;
 
     (value >> start) & mask
 }
@@ -264,69 +289,53 @@ fn bits(value: u32, start: u32, end: u32) -> u32 {
 fn sign_extend(value: u32, width: u32) -> i64 {
     let shift = u32::BITS - width;
 
-    ((value << shift).cast_signed() >> shift) as _
+    ((value << shift).cast_signed() >> shift) as i64
 }
 
-const F7_START: u32 = 25;
-const F7_END: u32 = 32;
-
-const RS3_START: u32 = 27;
-const RS3_END: u32 = 32;
-
-const RS2_START: u32 = 20;
-const RS2_END: u32 = 25;
-
-const RS1_START: u32 = 15;
-const RS1_END: u32 = 20;
-
-const F3_START: u32 = 12;
-const F3_END: u32 = 15;
-
-const RD_START: u32 = 7;
-const RD_END: u32 = 12;
-
-const OP_START: u32 = 0;
-const OP_END: u32 = 7;
-
-const F5_START: u32 = 27;
-const F5_END: u32 = 32;
-
 fn f7(value: u32) -> u8 {
-    bits(value, F7_START, F7_END) as _
+    bits(value, 25, 32) as _
 }
 
 fn rs3(value: u32) -> u8 {
-    bits(value, RS3_START, RS3_END) as _
-}
-
-fn rs2(value: u32) -> u8 {
-    bits(value, RS2_START, RS2_END) as _
-}
-
-fn rs1(value: u32) -> u8 {
-    bits(value, RS1_START, RS1_END) as _
-}
-
-fn f3(value: u32) -> u8 {
-    bits(value, F3_START, F3_END) as _
-}
-
-fn rd(value: u32) -> u8 {
-    bits(value, RD_START, RD_END) as _
-}
-
-fn op(value: u32) -> u8 {
-    bits(value, OP_START, OP_END) as _
+    bits(value, 27, 32) as _
 }
 
 fn f5(value: u32) -> u8 {
-    bits(value, F5_START, F5_END) as _
+    rs3(value)
+}
+
+fn rs2(value: u32) -> u8 {
+    bits(value, 20, 25) as _
+}
+
+fn rs1(value: u32) -> u8 {
+    bits(value, 15, 20) as _
+}
+
+fn f3(value: u32) -> u8 {
+    bits(value, 12, 15) as _
+}
+
+fn rd(value: u32) -> u8 {
+    bits(value, 7, 12) as _
+}
+
+fn op(value: u32) -> u8 {
+    bits(value, 0, 7) as _
+}
+
+fn ordering(value: u32) -> Ordering {
+    match f7(value) & 0b11 {
+        0b00 => Ordering::Relaxed,
+        0b10 => Ordering::Acquire,
+        0b01 => Ordering::Release,
+        0b11 => Ordering::SeqCst,
+        _ => unreachable!(),
+    }
 }
 
 fn i_type_imm(value: u32) -> i64 {
-    let imm11_to_0 = bits(value, 20, 32);
-
-    sign_extend(imm11_to_0, 12)
+    sign_extend(bits(value, 20, 32), 12)
 }
 
 fn s_type_imm(value: u32) -> i64 {
@@ -341,14 +350,12 @@ fn b_type_imm(value: u32) -> i64 {
     let imm10_to_5 = bits(value, 25, 31);
     let imm4_to_1 = bits(value, 8, 12);
     let imm11 = bits(value, 7, 8);
-
     let imm = (imm12 << 12) | (imm11 << 11) | (imm10_to_5 << 5) | (imm4_to_1 << 1);
 
     sign_extend(imm, 13)
 }
 
 fn u_type_imm(value: u32) -> i64 {
-    // Sign extend with casting
     (value & 0xFFFF_F000) as i32 as i64
 }
 
@@ -357,386 +364,369 @@ fn j_type_imm(value: u32) -> i64 {
     let imm10_to_1 = bits(value, 21, 31);
     let imm11 = bits(value, 20, 21);
     let imm19_to_12 = bits(value, 12, 20);
-
     let imm = (imm20 << 20) | (imm19_to_12 << 12) | (imm11 << 11) | (imm10_to_1 << 1);
 
     sign_extend(imm, 21)
+}
+
+#[cold]
+fn unsupported(instr: u32) -> ! {
+    unimplemented!(
+        "unsupported instruction 0x{:08x} (f7=0x{:02x}, f3=0x{:x}, op=0b{:07b})",
+        instr,
+        f7(instr),
+        f3(instr),
+        op(instr),
+    )
+}
+
+fn float_size(instr: u32, f7: u8) -> FloatSize {
+    match f7 & 0b11 {
+        0 => FloatSize::Single,
+        1 => FloatSize::Double,
+        _ => unsupported(instr),
+    }
+}
+
+fn fp_mem_size(instr: u32, f3: u8) -> FloatSize {
+    match f3 {
+        0x2 => FloatSize::Single,
+        0x3 => FloatSize::Double,
+        _ => unsupported(instr),
+    }
 }
 
 impl Instruction {
     pub fn new(instr: u32) -> Self {
         let f7 = f7(instr);
         let f3 = f3(instr);
-        let op = op(instr);
 
         // https://book.rvemu.app/instruction-set/01-rv64i.html
         // https://docs.riscv.org/reference/isa/v20260120/unpriv/intro.html
-        match (f7, f3, op) {
-            // 32I
-            (0x00, 0x0, 0b0110011) => Instruction::r_type(instr, AluOp::Add, WordSize::Double),
-            (0x20, 0x0, 0b0110011) => Instruction::r_type(instr, AluOp::Sub, WordSize::Double),
-            (0x00, 0x4, 0b0110011) => Instruction::r_type(instr, AluOp::Xor, WordSize::Double),
-            (0x00, 0x6, 0b0110011) => Instruction::r_type(instr, AluOp::Or, WordSize::Double),
-            (0x00, 0x7, 0b0110011) => Instruction::r_type(instr, AluOp::And, WordSize::Double),
-            (0x00, 0x1, 0b0110011) => Instruction::r_type(instr, AluOp::Sll, WordSize::Double),
-            (0x00, 0x5, 0b0110011) => Instruction::r_type(instr, AluOp::Srl, WordSize::Double),
-            (0x20, 0x5, 0b0110011) => Instruction::r_type(instr, AluOp::Sra, WordSize::Double),
-            (0x00, 0x2, 0b0110011) => Instruction::r_type(instr, AluOp::Slt, WordSize::Double),
-            (0x00, 0x3, 0b0110011) => Instruction::r_type(instr, AluOp::Sltu, WordSize::Double),
-            // 64I
-            (0x00, 0x0, 0b0111011) => Instruction::r_type(instr, AluOp::Add, WordSize::Single),
-            (0x20, 0x0, 0b0111011) => Instruction::r_type(instr, AluOp::Sub, WordSize::Single),
-            (0x00, 0x1, 0b0111011) => Instruction::r_type(instr, AluOp::Sll, WordSize::Single),
-            (0x00, 0x5, 0b0111011) => Instruction::r_type(instr, AluOp::Srl, WordSize::Single),
-            (0x20, 0x5, 0b0111011) => Instruction::r_type(instr, AluOp::Sra, WordSize::Single),
-            // I-Type
-            (_, 0x0, 0b0010011) => Instruction::i_type(instr, AluOp::Add, WordSize::Double),
-            (_, 0x4, 0b0010011) => Instruction::i_type(instr, AluOp::Xor, WordSize::Double),
-            (_, 0x6, 0b0010011) => Instruction::i_type(instr, AluOp::Or, WordSize::Double),
-            (_, 0x7, 0b0010011) => Instruction::i_type(instr, AluOp::And, WordSize::Double),
-            (f7, 0x1, 0b0010011) if f7 >> 1 == 0x00 => {
-                Instruction::i_type(instr, AluOp::Sll, WordSize::Double)
-            }
-            (f7, 0x5, 0b0010011) if f7 >> 1 == 0x00 => {
-                Instruction::i_type(instr, AluOp::Srl, WordSize::Double)
-            }
-            (f7, 0x5, 0b0010011) if f7 >> 1 == 0x10 => {
-                Instruction::i_type(instr, AluOp::Sra, WordSize::Double)
-            }
-            (_, 0x2, 0b0010011) => Instruction::i_type(instr, AluOp::Slt, WordSize::Double),
-            (_, 0x3, 0b0010011) => Instruction::i_type(instr, AluOp::Sltu, WordSize::Double),
-            // Word
-            (_, 0x0, 0b0011011) => Instruction::i_type(instr, AluOp::Add, WordSize::Single),
-            (0x00, 0x1, 0b0011011) => Instruction::i_type(instr, AluOp::Sll, WordSize::Single),
-            (0x00, 0x5, 0b0011011) => Instruction::i_type(instr, AluOp::Srl, WordSize::Single),
-            (0x20, 0x5, 0b0011011) => Instruction::i_type(instr, AluOp::Sra, WordSize::Single),
-            // Load
-            (_, 0x0, 0b0000011) => Instruction::load(instr, DataSize::Byte, SignExtend::Msb),
-            (_, 0x1, 0b0000011) => Instruction::load(instr, DataSize::HalfWord, SignExtend::Msb),
-            (_, 0x2, 0b0000011) => Instruction::load(instr, DataSize::Word, SignExtend::Msb),
-            (_, 0x3, 0b0000011) => Instruction::load(instr, DataSize::DoubleWord, SignExtend::Zero),
-            (_, 0x4, 0b0000011) => Instruction::load(instr, DataSize::Byte, SignExtend::Zero),
-            (_, 0x5, 0b0000011) => Instruction::load(instr, DataSize::HalfWord, SignExtend::Zero),
-            (_, 0x6, 0b0000011) => Instruction::load(instr, DataSize::Word, SignExtend::Zero),
-            // Store
-            (_, 0x0, 0b0100011) => Instruction::store(instr, DataSize::Byte),
-            (_, 0x1, 0b0100011) => Instruction::store(instr, DataSize::HalfWord),
-            (_, 0x2, 0b0100011) => Instruction::store(instr, DataSize::Word),
-            (_, 0x3, 0b0100011) => Instruction::store(instr, DataSize::DoubleWord),
-            // Branch
-            (_, 0x0, 0b1100011) => Instruction::branch(instr, Condition::Eq),
-            (_, 0x1, 0b1100011) => Instruction::branch(instr, Condition::Ne),
-            (_, 0x4, 0b1100011) => Instruction::branch(instr, Condition::Lt),
-            (_, 0x5, 0b1100011) => Instruction::branch(instr, Condition::Ge),
-            (_, 0x6, 0b1100011) => Instruction::branch(instr, Condition::Ltu),
-            (_, 0x7, 0b1100011) => Instruction::branch(instr, Condition::Geu),
-            // jal
-            (_, _, 0b1101111) => Instruction::jal(instr),
-            // jalr
-            (_, 0x0, 0b1100111) => Instruction::jalr(instr),
-            // lui
-            (_, _, 0b0110111) => Instruction::lui(instr),
-            (_, _, 0b0010111) => Instruction::auipc(instr),
-            // fence (with Zifencei extension)
-            (_, 0x0, 0b0001111) | (_, 0x1, 0b0001111) => Instruction::fence(),
-            // ecall
-            _ if instr == 0x00000073 => Instruction::ecall(),
-            // ebreak
-            _ if instr == 0x00100073 => Instruction::ebreak(),
-            // M extension
-            (0x01, 0x0, 0b0110011) => Instruction::r_type(instr, AluOp::Mul, WordSize::Double),
-            (0x01, 0x1, 0b0110011) => Instruction::r_type(instr, AluOp::MulHigh, WordSize::Double),
-            (0x01, 0x2, 0b0110011) => {
-                Instruction::r_type(instr, AluOp::MulHighSignedU, WordSize::Double)
-            }
-            (0x01, 0x3, 0b0110011) => Instruction::r_type(instr, AluOp::MulHighU, WordSize::Double),
-            (0x01, 0x4, 0b0110011) => Instruction::r_type(instr, AluOp::Div, WordSize::Double),
-            (0x01, 0x5, 0b0110011) => Instruction::r_type(instr, AluOp::DivU, WordSize::Double),
-            (0x01, 0x6, 0b0110011) => Instruction::r_type(instr, AluOp::Rem, WordSize::Double),
-            (0x01, 0x7, 0b0110011) => Instruction::r_type(instr, AluOp::RemU, WordSize::Double),
-            (0x01, 0x0, 0b0111011) => Instruction::r_type(instr, AluOp::Mul, WordSize::Single),
-            (0x01, 0x4, 0b0111011) => Instruction::r_type(instr, AluOp::Div, WordSize::Single),
-            (0x01, 0x5, 0b0111011) => Instruction::r_type(instr, AluOp::DivU, WordSize::Single),
-            (0x01, 0x6, 0b0111011) => Instruction::r_type(instr, AluOp::Rem, WordSize::Single),
-            (0x01, 0x7, 0b0111011) => Instruction::r_type(instr, AluOp::RemU, WordSize::Single),
-            // F + D extension
-            (_, 0x2, 0b0000111) => Instruction::float_load(instr, FloatSize::Single),
-            (_, 0x3, 0b0000111) => Instruction::float_load(instr, FloatSize::Double),
-            (_, 0x2, 0b0100111) => Instruction::float_store(instr, FloatSize::Single),
-            (_, 0x3, 0b0100111) => Instruction::float_store(instr, FloatSize::Double),
-            (f7, rm, 0b1000011) if f7 & 0b11 == 0 => Instruction::float_fused(
-                instr,
-                RoundingMode::from_bits(rm),
-                FusedOp::Add,
-                FloatSize::Single,
-            ),
-            (f7, rm, 0b1000011) if f7 & 0b11 == 1 => Instruction::float_fused(
-                instr,
-                RoundingMode::from_bits(rm),
-                FusedOp::Add,
-                FloatSize::Double,
-            ),
-            (f7, rm, 0b1000111) if f7 & 0b11 == 0 => Instruction::float_fused(
-                instr,
-                RoundingMode::from_bits(rm),
-                FusedOp::Sub,
-                FloatSize::Single,
-            ),
-            (f7, rm, 0b1000111) if f7 & 0b11 == 1 => Instruction::float_fused(
-                instr,
-                RoundingMode::from_bits(rm),
-                FusedOp::Sub,
-                FloatSize::Double,
-            ),
-            (f7, rm, 0b1001011) if f7 & 0b11 == 0 => Instruction::float_fused(
-                instr,
-                RoundingMode::from_bits(rm),
-                FusedOp::NegateSub,
-                FloatSize::Single,
-            ),
-            (f7, rm, 0b1001011) if f7 & 0b11 == 1 => Instruction::float_fused(
-                instr,
-                RoundingMode::from_bits(rm),
-                FusedOp::NegateSub,
-                FloatSize::Double,
-            ),
-            (f7, rm, 0b1001111) if f7 & 0b11 == 0 => Instruction::float_fused(
-                instr,
-                RoundingMode::from_bits(rm),
-                FusedOp::NegateAdd,
-                FloatSize::Single,
-            ),
-            (f7, rm, 0b1001111) if f7 & 0b11 == 1 => Instruction::float_fused(
-                instr,
-                RoundingMode::from_bits(rm),
-                FusedOp::NegateAdd,
-                FloatSize::Double,
-            ),
-            (0x00, rm, 0b1010011) => Instruction::float_arithmetic(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuArithmeticOp::Add,
-                FloatSize::Single,
-            ),
-            (0x01, rm, 0b1010011) => Instruction::float_arithmetic(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuArithmeticOp::Add,
-                FloatSize::Double,
-            ),
-            (0x04, rm, 0b1010011) => Instruction::float_arithmetic(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuArithmeticOp::Sub,
-                FloatSize::Single,
-            ),
-            (0x05, rm, 0b1010011) => Instruction::float_arithmetic(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuArithmeticOp::Sub,
-                FloatSize::Double,
-            ),
-            (0x08, rm, 0b1010011) => Instruction::float_arithmetic(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuArithmeticOp::Mul,
-                FloatSize::Single,
-            ),
-            (0x09, rm, 0b1010011) => Instruction::float_arithmetic(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuArithmeticOp::Mul,
-                FloatSize::Double,
-            ),
-            (0x0c, rm, 0b1010011) => Instruction::float_arithmetic(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuArithmeticOp::Div,
-                FloatSize::Single,
-            ),
-            (0x0d, rm, 0b1010011) => Instruction::float_arithmetic(
-                instr,
-                RoundingMode::from_bits(rm),
-                FpuArithmeticOp::Div,
-                FloatSize::Double,
-            ),
-            (0x2c, rm, 0b1010011) if rs2(instr) == 0 => {
-                Instruction::float_sqrt(instr, RoundingMode::from_bits(rm), FloatSize::Single)
-            }
-            (0x2d, rm, 0b1010011) if rs2(instr) == 0 => {
-                Instruction::float_sqrt(instr, RoundingMode::from_bits(rm), FloatSize::Double)
-            }
-            (0x10, 0x0, 0b1010011) => Instruction::float_sign_injection(
-                instr,
-                SignInjectionOp::Standard,
-                FloatSize::Single,
-            ),
-            (0x11, 0x0, 0b1010011) => Instruction::float_sign_injection(
-                instr,
-                SignInjectionOp::Standard,
-                FloatSize::Double,
-            ),
-            (0x10, 0x1, 0b1010011) => {
-                Instruction::float_sign_injection(instr, SignInjectionOp::Negate, FloatSize::Single)
-            }
-            (0x11, 0x1, 0b1010011) => {
-                Instruction::float_sign_injection(instr, SignInjectionOp::Negate, FloatSize::Double)
-            }
-            (0x10, 0x2, 0b1010011) => {
-                Instruction::float_sign_injection(instr, SignInjectionOp::Xor, FloatSize::Single)
-            }
-            (0x11, 0x2, 0b1010011) => {
-                Instruction::float_sign_injection(instr, SignInjectionOp::Xor, FloatSize::Double)
-            }
-            (0x14, 0x0, 0b1010011) => Instruction::float_min(instr, FloatSize::Single),
-            (0x15, 0x0, 0b1010011) => Instruction::float_min(instr, FloatSize::Double),
-            (0x14, 0x1, 0b1010011) => Instruction::float_max(instr, FloatSize::Single),
-            (0x15, 0x1, 0b1010011) => Instruction::float_max(instr, FloatSize::Double),
-            (0x60, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_to_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                ToIntOp::Signed,
-                FloatSize::Single,
-            ),
-            (0x61, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_to_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                ToIntOp::Signed,
-                FloatSize::Double,
-            ),
-            (0x60, rm, 0b1010011) if rs2(instr) == 1 => Instruction::float_to_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                ToIntOp::Unsigned,
-                FloatSize::Single,
-            ),
-            (0x61, rm, 0b1010011) if rs2(instr) == 1 => Instruction::float_to_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                ToIntOp::Unsigned,
-                FloatSize::Double,
-            ),
-            (0x78, 0x0, 0b1010011) if rs2(instr) == 0 => {
-                Instruction::move_int_to_float(instr, FloatSize::Single)
-            }
-            (0x79, 0x0, 0b1010011) if rs2(instr) == 0 => {
-                Instruction::move_int_to_float(instr, FloatSize::Double)
-            }
-            (0x50, 0x2, 0b1010011) => Instruction::float_equal(instr, FloatSize::Single),
-            (0x51, 0x2, 0b1010011) => Instruction::float_equal(instr, FloatSize::Double),
-            (0x50, 0x1, 0b1010011) => Instruction::float_less_than(instr, FloatSize::Single),
-            (0x51, 0x1, 0b1010011) => Instruction::float_less_than(instr, FloatSize::Double),
-            (0x50, 0x0, 0b1010011) => {
-                Instruction::float_less_than_or_equal(instr, FloatSize::Single)
-            }
-            (0x51, 0x0, 0b1010011) => {
-                Instruction::float_less_than_or_equal(instr, FloatSize::Double)
-            }
-            (0x70, 0x1, 0b1010011) if rs2(instr) == 0 => {
-                Instruction::float_class(instr, FloatSize::Single)
-            }
-            (0x71, 0x1, 0b1010011) if rs2(instr) == 0 => {
-                Instruction::float_class(instr, FloatSize::Double)
-            }
-            (0x68, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_from_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                FromIntOp::Signed,
-                FloatSize::Single,
-            ),
-            (0x69, rm, 0b1010011) if rs2(instr) == 0 => Instruction::float_from_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                FromIntOp::Signed,
-                FloatSize::Double,
-            ),
-            (0x68, rm, 0b1010011) if rs2(instr) == 1 => Instruction::float_from_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                FromIntOp::Unsigned,
-                FloatSize::Single,
-            ),
-            (0x69, rm, 0b1010011) if rs2(instr) == 1 => Instruction::float_from_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                FromIntOp::Unsigned,
-                FloatSize::Double,
-            ),
-            (0x70, 0x0, 0b1010011) if rs2(instr) == 0 => {
-                Instruction::move_float_to_int(instr, FloatSize::Single)
-            }
-            (0x71, 0x0, 0b1010011) if rs2(instr) == 0 => {
-                Instruction::move_float_to_int(instr, FloatSize::Double)
-            }
-            (0x60, rm, 0b1010011) if rs2(instr) == 0b10 => Instruction::float_to_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                ToIntOp::SignedDouble,
-                FloatSize::Single,
-            ),
-            (0x61, rm, 0b1010011) if rs2(instr) == 0b10 => Instruction::float_to_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                ToIntOp::SignedDouble,
-                FloatSize::Double,
-            ),
-            (0x60, rm, 0b1010011) if rs2(instr) == 0b11 => Instruction::float_to_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                ToIntOp::UnsignedDouble,
-                FloatSize::Single,
-            ),
-            (0x61, rm, 0b1010011) if rs2(instr) == 0b11 => Instruction::float_to_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                ToIntOp::UnsignedDouble,
-                FloatSize::Double,
-            ),
-            (0x68, rm, 0b1010011) if rs2(instr) == 0b10 => Instruction::float_from_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                FromIntOp::SignedDouble,
-                FloatSize::Single,
-            ),
-            (0x69, rm, 0b1010011) if rs2(instr) == 0b10 => Instruction::float_from_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                FromIntOp::SignedDouble,
-                FloatSize::Double,
-            ),
-            (0x68, rm, 0b1010011) if rs2(instr) == 0b11 => Instruction::float_from_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                FromIntOp::UnsignedDouble,
-                FloatSize::Single,
-            ),
-            (0x69, rm, 0b1010011) if rs2(instr) == 0b11 => Instruction::float_from_int(
-                instr,
-                RoundingMode::from_bits(rm),
-                FromIntOp::UnsignedDouble,
-                FloatSize::Double,
-            ),
-            (0x20, rm, 0b1010011) if rs2(instr) == 1 => {
-                Instruction::float_to_single(instr, RoundingMode::from_bits(rm))
-            }
-            (0x21, rm, 0b1010011) if rs2(instr) == 0 => {
-                Instruction::float_to_double(instr, RoundingMode::from_bits(rm))
-            }
-            // A extension
-            (_, 0x2, 0b0101111) if f5(instr) == 0x02 && rs2(instr) == 0 => {
-                Instruction::load_reserved(instr, DataSize::Word)
-            }
-            (_, 0x3, 0b0101111) if f5(instr) == 0x02 && rs2(instr) == 0 => {
-                Instruction::load_reserved(instr, DataSize::DoubleWord)
-            }
-            (_, 0x2, 0b0101111) if f5(instr) == 0x03 => {
-                Instruction::store_conditional(instr, DataSize::Word)
-            }
-            (_, 0x3, 0b0101111) if f5(instr) == 0x03 => {
-                Instruction::store_conditional(instr, DataSize::DoubleWord)
+        match op(instr) {
+            // R-type
+            0b0110011 => Self::decode_alu_r(instr, f7, f3, WordSize::Double),
+            0b0111011 => Self::decode_alu_r(instr, f7, f3, WordSize::Single),
+
+            // I-type
+            0b0010011 => {
+                let alu_op = match (f7 >> 1, f3) {
+                    (_, 0x0) => AluOp::Add,
+                    (_, 0x2) => AluOp::Slt,
+                    (_, 0x3) => AluOp::Sltu,
+                    (_, 0x4) => AluOp::Xor,
+                    (_, 0x6) => AluOp::Or,
+                    (_, 0x7) => AluOp::And,
+                    (0x00, 0x1) => AluOp::Sll,
+                    (0x00, 0x5) => AluOp::Srl,
+                    (0x10, 0x5) => AluOp::Sra,
+                    _ => unsupported(instr),
+                };
+
+                Self::i_type(instr, alu_op, WordSize::Double)
             }
 
-            (f7, f3, op) => unimplemented!("0x{:x} 0x{:x} 0b{:b}", f7, f3, op),
+            // 32-bit I-type
+            0b0011011 => {
+                let alu_op = match (f7, f3) {
+                    (_, 0x0) => AluOp::Add,
+                    (0x00, 0x1) => AluOp::Sll,
+                    (0x00, 0x5) => AluOp::Srl,
+                    (0x20, 0x5) => AluOp::Sra,
+                    _ => unsupported(instr),
+                };
+
+                Self::i_type(instr, alu_op, WordSize::Single)
+            }
+
+            // Load
+            0b0000011 => match f3 {
+                0x0 => Self::load(instr, DataSize::Byte, SignExtend::Msb),
+                0x1 => Self::load(instr, DataSize::HalfWord, SignExtend::Msb),
+                0x2 => Self::load(instr, DataSize::Word, SignExtend::Msb),
+                0x3 => Self::load(instr, DataSize::DoubleWord, SignExtend::Zero),
+                0x4 => Self::load(instr, DataSize::Byte, SignExtend::Zero),
+                0x5 => Self::load(instr, DataSize::HalfWord, SignExtend::Zero),
+                0x6 => Self::load(instr, DataSize::Word, SignExtend::Zero),
+                _ => unsupported(instr),
+            },
+
+            // Store
+            0b0100011 => {
+                let size = match f3 {
+                    0x0 => DataSize::Byte,
+                    0x1 => DataSize::HalfWord,
+                    0x2 => DataSize::Word,
+                    0x3 => DataSize::DoubleWord,
+                    _ => unsupported(instr),
+                };
+                Self::store(instr, size)
+            }
+
+            // Branch
+            0b1100011 => {
+                let cond = match f3 {
+                    0x0 => Condition::Eq,
+                    0x1 => Condition::Ne,
+                    0x4 => Condition::Lt,
+                    0x5 => Condition::Ge,
+                    0x6 => Condition::Ltu,
+                    0x7 => Condition::Geu,
+                    _ => unsupported(instr),
+                };
+                Self::branch(instr, cond)
+            }
+
+            // Jumps, upper immediates, fences, system
+            0b1101111 => Self::Jal {
+                rd: rd(instr),
+                imm: j_type_imm(instr),
+            },
+            0b1100111 if f3 == 0x0 => Self::Jalr {
+                rd: rd(instr),
+                rs1: rs1(instr),
+                imm: i_type_imm(instr),
+            },
+            0b0110111 => Self::Lui {
+                rd: rd(instr),
+                imm: u_type_imm(instr),
+            },
+            0b0010111 => Self::Auipc {
+                rd: rd(instr),
+                imm: u_type_imm(instr),
+            },
+            0b0001111 if f3 == 0x0 || f3 == 0x1 => Self::Fence,
+            0b1110011 => match instr {
+                0x0000_0073 => Self::ECall,
+                0x0010_0073 => Self::EBreak,
+                _ => unsupported(instr),
+            },
+
+            // Load-FP / Store-FP
+            0b0000111 => Self::float_load(instr, fp_mem_size(instr, f3)),
+            0b0100111 => Self::float_store(instr, fp_mem_size(instr, f3)),
+
+            // Fused multiply-add (FMADD / FMSUB / FNMSUB / FNMADD)
+            op @ (0b1000011 | 0b1000111 | 0b1001011 | 0b1001111) => {
+                let fused_op = match op {
+                    0b1000011 => FusedOp::Add,
+                    0b1000111 => FusedOp::Sub,
+                    0b1001011 => FusedOp::NegateSub,
+                    0b1001111 => FusedOp::NegateAdd,
+                    _ => unreachable!(),
+                };
+
+                Self::float_fused(
+                    instr,
+                    RoundingMode::from_bits(f3),
+                    fused_op,
+                    float_size(instr, f7),
+                )
+            }
+
+            // (F + D)
+            0b1010011 => Self::decode_op_fp(instr, f7, f3),
+
+            // A extension
+            0b0101111 => Self::decode_amo(instr, f3),
+
+            _ => unsupported(instr),
+        }
+    }
+
+    fn decode_alu_r(instr: u32, f7: u8, f3: u8, width: WordSize) -> Self {
+        let alu_op = match (f7, f3) {
+            (0x00, 0x0) => AluOp::Add,
+            (0x20, 0x0) => AluOp::Sub,
+            (0x00, 0x1) => AluOp::Sll,
+            (0x00, 0x5) => AluOp::Srl,
+            (0x20, 0x5) => AluOp::Sra,
+            (0x01, 0x0) => AluOp::Mul,
+            (0x01, 0x4) => AluOp::Div,
+            (0x01, 0x5) => AluOp::DivU,
+            (0x01, 0x6) => AluOp::Rem,
+            (0x01, 0x7) => AluOp::RemU,
+            (0x00, 0x2) if width == WordSize::Double => AluOp::Slt,
+            (0x00, 0x3) if width == WordSize::Double => AluOp::Sltu,
+            (0x00, 0x4) if width == WordSize::Double => AluOp::Xor,
+            (0x00, 0x6) if width == WordSize::Double => AluOp::Or,
+            (0x00, 0x7) if width == WordSize::Double => AluOp::And,
+            (0x01, 0x1) if width == WordSize::Double => AluOp::MulHigh,
+            (0x01, 0x2) if width == WordSize::Double => AluOp::MulHighSignedU,
+            (0x01, 0x3) if width == WordSize::Double => AluOp::MulHighU,
+            _ => unsupported(instr),
+        };
+
+        Self::r_type(instr, alu_op, width)
+    }
+
+    fn decode_op_fp(instr: u32, f7: u8, f3: u8) -> Self {
+        let width = float_size(instr, f7);
+        let rs2 = rs2(instr);
+
+        match f5(instr) {
+            0x00 => Self::float_arithmetic(
+                instr,
+                RoundingMode::from_bits(f3),
+                FpuArithmeticOp::Add,
+                width,
+            ),
+            0x01 => Self::float_arithmetic(
+                instr,
+                RoundingMode::from_bits(f3),
+                FpuArithmeticOp::Sub,
+                width,
+            ),
+            0x02 => Self::float_arithmetic(
+                instr,
+                RoundingMode::from_bits(f3),
+                FpuArithmeticOp::Mul,
+                width,
+            ),
+            0x03 => Self::float_arithmetic(
+                instr,
+                RoundingMode::from_bits(f3),
+                FpuArithmeticOp::Div,
+                width,
+            ),
+            0x04 => {
+                let op = match f3 {
+                    0x0 => SignInjectionOp::Standard,
+                    0x1 => SignInjectionOp::Negate,
+                    0x2 => SignInjectionOp::Xor,
+                    _ => unsupported(instr),
+                };
+
+                Self::float_sign_injection(instr, op, width)
+            }
+            0x05 => match f3 {
+                0x0 => Self::Min {
+                    rd: rd(instr),
+                    rs1: rs1(instr),
+                    rs2,
+                    width,
+                },
+                0x1 => Self::Max {
+                    rd: rd(instr),
+                    rs1: rs1(instr),
+                    rs2,
+                    width,
+                },
+                _ => unsupported(instr),
+            },
+            0x08 => match (width, rs2) {
+                (FloatSize::Single, 1) => Self::DoubleToSingle {
+                    rd: rd(instr),
+                    rs1: rs1(instr),
+                    rm: RoundingMode::from_bits(f3),
+                },
+                (FloatSize::Double, 0) => Self::SingleToDouble {
+                    rd: rd(instr),
+                    rs1: rs1(instr),
+                    rm: RoundingMode::from_bits(f3),
+                },
+                _ => unsupported(instr),
+            },
+            0x0b if rs2 == 0 => Self::Sqrt {
+                rd: rd(instr),
+                rs1: rs1(instr),
+                rm: RoundingMode::from_bits(f3),
+                width,
+            },
+            0x14 => {
+                let op = match f3 {
+                    0x0 => FpuCompare::LessThanOrEqual,
+                    0x1 => FpuCompare::LessThan,
+                    0x2 => FpuCompare::Equal,
+                    _ => unsupported(instr),
+                };
+                Self::float_compare(instr, op, width)
+            }
+            0x18 => {
+                let op = match rs2 {
+                    0b00 => ToIntOp::Signed,
+                    0b01 => ToIntOp::Unsigned,
+                    0b10 => ToIntOp::SignedDouble,
+                    0b11 => ToIntOp::UnsignedDouble,
+                    _ => unsupported(instr),
+                };
+                Self::FloatToInt {
+                    rd: rd(instr),
+                    rs1: rs1(instr),
+                    rm: RoundingMode::from_bits(f3),
+                    op,
+                    width,
+                }
+            }
+            0x1a => {
+                let op = match rs2 {
+                    0b00 => FromIntOp::Signed,
+                    0b01 => FromIntOp::Unsigned,
+                    0b10 => FromIntOp::SignedDouble,
+                    0b11 => FromIntOp::UnsignedDouble,
+                    _ => unsupported(instr),
+                };
+                Self::IntToFloat {
+                    rd: rd(instr),
+                    rs1: rs1(instr),
+                    rm: RoundingMode::from_bits(f3),
+                    op,
+                    width,
+                }
+            }
+            0x1c if rs2 == 0 => match f3 {
+                0x0 => Self::MoveFloatToInt {
+                    rd: rd(instr),
+                    rs1: rs1(instr),
+                    width,
+                },
+                0x1 => Self::Class {
+                    rd: rd(instr),
+                    rs1: rs1(instr),
+                    width,
+                },
+                _ => unsupported(instr),
+            },
+            0x1e if f3 == 0 && rs2 == 0 => Self::MoveIntToFloat {
+                rd: rd(instr),
+                rs1: rs1(instr),
+                width,
+            },
+            _ => unsupported(instr),
+        }
+    }
+
+    fn decode_amo(instr: u32, f3: u8) -> Self {
+        let (data_size, word_size) = match f3 {
+            0x2 => (DataSize::Word, WordSize::Single),
+            0x3 => (DataSize::DoubleWord, WordSize::Double),
+            _ => unsupported(instr),
+        };
+
+        match f5(instr) {
+            0x02 if rs2(instr) == 0 => Self::LoadReserved {
+                rd: rd(instr),
+                rs1: rs1(instr),
+                size: data_size,
+                ordering: ordering(instr),
+            },
+            0x03 => Self::StoreConditional {
+                rd: rd(instr),
+                rs1: rs1(instr),
+                rs2: rs2(instr),
+                size: data_size,
+                ordering: ordering(instr),
+            },
+            0x00 => Self::atomic(instr, word_size, AmoOp::Add),
+            0x01 => Self::atomic(instr, word_size, AmoOp::Swap),
+            0x04 => Self::atomic(instr, word_size, AmoOp::Xor),
+            0x08 => Self::atomic(instr, word_size, AmoOp::Or),
+            0x0c => Self::atomic(instr, word_size, AmoOp::And),
+            0x10 => Self::atomic(instr, word_size, AmoOp::Min),
+            0x14 => Self::atomic(instr, word_size, AmoOp::Max),
+            0x18 => Self::atomic(instr, word_size, AmoOp::MinU),
+            0x1c => Self::atomic(instr, word_size, AmoOp::MaxU),
+            _ => unsupported(instr),
         }
     }
 
@@ -793,47 +783,6 @@ impl Instruction {
         }
     }
 
-    fn jal(instruction: u32) -> Self {
-        Self::Jal {
-            rd: rd(instruction),
-            imm: j_type_imm(instruction),
-        }
-    }
-
-    fn jalr(instruction: u32) -> Self {
-        Self::Jalr {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            imm: i_type_imm(instruction),
-        }
-    }
-
-    fn lui(instruction: u32) -> Self {
-        Self::Lui {
-            rd: rd(instruction),
-            imm: u_type_imm(instruction),
-        }
-    }
-
-    fn auipc(instruction: u32) -> Self {
-        Self::Auipc {
-            rd: rd(instruction),
-            imm: u_type_imm(instruction),
-        }
-    }
-
-    fn fence() -> Self {
-        Self::Fence
-    }
-
-    fn ecall() -> Self {
-        Self::ECall
-    }
-
-    fn ebreak() -> Self {
-        Self::EBreak
-    }
-
     fn float_arithmetic(
         instruction: u32,
         rm: RoundingMode,
@@ -862,15 +811,6 @@ impl Instruction {
         }
     }
 
-    fn float_sqrt(instruction: u32, rm: RoundingMode, width: FloatSize) -> Self {
-        Self::Sqrt {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            rm,
-            width,
-        }
-    }
-
     fn float_sign_injection(instruction: u32, op: SignInjectionOp, width: FloatSize) -> Self {
         Self::SignInjection {
             rd: rd(instruction),
@@ -881,111 +821,13 @@ impl Instruction {
         }
     }
 
-    fn float_min(instruction: u32, width: FloatSize) -> Self {
-        Self::Min {
+    fn float_compare(instruction: u32, op: FpuCompare, width: FloatSize) -> Self {
+        Self::FloatCompare {
             rd: rd(instruction),
             rs1: rs1(instruction),
             rs2: rs2(instruction),
-            width,
-        }
-    }
-
-    fn float_max(instruction: u32, width: FloatSize) -> Self {
-        Self::Max {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            rs2: rs2(instruction),
-            width,
-        }
-    }
-
-    fn float_to_int(instruction: u32, rm: RoundingMode, op: ToIntOp, width: FloatSize) -> Self {
-        Self::FloatToInt {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            rm,
             op,
             width,
-        }
-    }
-
-    fn float_from_int(instruction: u32, rm: RoundingMode, op: FromIntOp, width: FloatSize) -> Self {
-        Self::IntToFloat {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            rm,
-            op,
-            width,
-        }
-    }
-
-    fn move_float_to_int(instruction: u32, width: FloatSize) -> Self {
-        Self::MoveFloatToInt {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            width,
-        }
-    }
-
-    fn move_int_to_float(instruction: u32, width: FloatSize) -> Self {
-        Self::MoveIntToFloat {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            width,
-        }
-    }
-
-    fn float_equal(instruction: u32, width: FloatSize) -> Self {
-        Self::FloatCompare {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            rs2: rs2(instruction),
-            op: FpuCompare::Equal,
-            width,
-        }
-    }
-
-    fn float_less_than(instruction: u32, width: FloatSize) -> Self {
-        Self::FloatCompare {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            rs2: rs2(instruction),
-            op: FpuCompare::LessThan,
-            width,
-        }
-    }
-
-    fn float_less_than_or_equal(instruction: u32, width: FloatSize) -> Self {
-        Self::FloatCompare {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            rs2: rs2(instruction),
-            op: FpuCompare::LessThanOrEqual,
-            width,
-        }
-    }
-
-    fn float_class(instruction: u32, width: FloatSize) -> Self {
-        Self::Class {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            width,
-        }
-    }
-
-    fn float_to_single(instruction: u32, rm: RoundingMode) -> Self {
-        Self::DoubleToSingle {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            rm,
-        }
-    }
-
-    fn float_to_double(instruction: u32, rm: RoundingMode) -> Self {
-        Self::SingleToDouble {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            rm,
         }
     }
 
@@ -1007,20 +849,14 @@ impl Instruction {
         }
     }
 
-    fn load_reserved(instruction: u32, size: DataSize) -> Self {
-        Self::LoadReserved {
-            rd: rd(instruction),
-            rs1: rs1(instruction),
-            size,
-        }
-    }
-
-    fn store_conditional(instruction: u32, size: DataSize) -> Self {
-        Self::StoreConditional {
+    fn atomic(instruction: u32, width: WordSize, op: AmoOp) -> Self {
+        Self::Atomic {
             rd: rd(instruction),
             rs1: rs1(instruction),
             rs2: rs2(instruction),
-            size,
+            width,
+            ordering: ordering(instruction),
+            op,
         }
     }
 }
@@ -1125,7 +961,6 @@ mod test {
 
     #[test]
     fn decode_i_type_and_shifts() {
-        // Negative 12-bit immediate (-2048)
         assert_eq!(
             Instruction::new(0x80010093), // addi x1, x2, -2048
             Instruction::AluIType {
@@ -1137,7 +972,6 @@ mod test {
             }
         );
 
-        // RV64 6-bit shamt (shamt = 63 sets bit 25, making f7 = 0x01 / 0x21)
         assert_eq!(
             Instruction::new(0x03f11093), // slli x1, x2, 63
             Instruction::AluIType {
@@ -1163,13 +997,12 @@ mod test {
             Instruction::AluIType {
                 rd: 1,
                 rs1: 2,
-                imm: 0x43f, // upper bits encode SRA; ALU masks shamt
+                imm: 0x43f,
                 op: AluOp::Sra,
                 width: WordSize::Double,
             }
         );
 
-        // RV64I 32-bit word shifts (5-bit shamt = 31)
         assert_eq!(
             Instruction::new(0x01f1109b), // slliw x1, x2, 31
             Instruction::AluIType {
@@ -1205,13 +1038,13 @@ mod test {
     #[test]
     fn decode_loads_and_stores() {
         let loads = [
-            (0xffc10083, DataSize::Byte, SignExtend::Msb), // lb x1, -4(x2)
-            (0xffc11083, DataSize::HalfWord, SignExtend::Msb), // lh x1, -4(x2)
-            (0xffc12083, DataSize::Word, SignExtend::Msb), // lw x1, -4(x2)
-            (0xffc13083, DataSize::DoubleWord, SignExtend::Zero), // ld x1, -4(x2)
-            (0xffc14083, DataSize::Byte, SignExtend::Zero), // lbu x1, -4(x2)
-            (0xffc15083, DataSize::HalfWord, SignExtend::Zero), // lhu x1, -4(x2)
-            (0xffc16083, DataSize::Word, SignExtend::Zero), // lwu x1, -4(x2)
+            (0xffc10083, DataSize::Byte, SignExtend::Msb),
+            (0xffc11083, DataSize::HalfWord, SignExtend::Msb),
+            (0xffc12083, DataSize::Word, SignExtend::Msb),
+            (0xffc13083, DataSize::DoubleWord, SignExtend::Zero),
+            (0xffc14083, DataSize::Byte, SignExtend::Zero),
+            (0xffc15083, DataSize::HalfWord, SignExtend::Zero),
+            (0xffc16083, DataSize::Word, SignExtend::Zero),
         ];
 
         for (raw, size, extend) in loads {
@@ -1228,9 +1061,9 @@ mod test {
         }
 
         let stores = [
-            (0xfe220823, DataSize::Byte),       // sb x2, -16(x4)
-            (0xfe221823, DataSize::HalfWord),   // sh x2, -16(x4)
-            (0xfe223823, DataSize::DoubleWord), // sd x2, -16(x4)
+            (0xfe220823, DataSize::Byte),
+            (0xfe221823, DataSize::HalfWord),
+            (0xfe223823, DataSize::DoubleWord),
         ];
 
         for (raw, size) in stores {
@@ -1249,12 +1082,12 @@ mod test {
     #[test]
     fn decode_branches_and_jumps() {
         let branches = [
-            (0xfe208ce3, -8, Condition::Eq),    // beq x1, x2, -8
-            (0x00209863, 16, Condition::Ne),    // bne x1, x2, 16
-            (0x8020c063, -4096, Condition::Lt), // blt x1, x2, -4096 (min B-imm)
-            (0x7e20dfe3, 4094, Condition::Ge),  // bge x1, x2, 4094  (max B-imm)
-            (0xfe20ece3, -8, Condition::Ltu),   // bltu x1, x2, -8
-            (0x0020f463, 8, Condition::Geu),    // bgeu x1, x2, 8
+            (0xfe208ce3, -8, Condition::Eq),
+            (0x00209863, 16, Condition::Ne),
+            (0x8020c063, -4096, Condition::Lt),
+            (0x7e20dfe3, 4094, Condition::Ge),
+            (0xfe20ece3, -8, Condition::Ltu),
+            (0x0020f463, 8, Condition::Geu),
         ];
 
         for (raw, imm, cond) in branches {
@@ -1269,16 +1102,15 @@ mod test {
             );
         }
 
-        // JAL min (-1 MiB) and max (+1 MiB - 2) offsets
         assert_eq!(
-            Instruction::new(0x800000ef), // jal x1, -1048576
+            Instruction::new(0x800000ef),
             Instruction::Jal {
                 rd: 1,
                 imm: -1_048_576,
             }
         );
         assert_eq!(
-            Instruction::new(0x7ffff0ef), // jal x1, 1048574
+            Instruction::new(0x7ffff0ef),
             Instruction::Jal {
                 rd: 1,
                 imm: 1_048_574,
@@ -1286,7 +1118,7 @@ mod test {
         );
 
         assert_eq!(
-            Instruction::new(0xff4100e7), // jalr x1, -12(x2)
+            Instruction::new(0xff4100e7),
             Instruction::Jalr {
                 rd: 1,
                 rs1: 2,
@@ -1297,16 +1129,15 @@ mod test {
 
     #[test]
     fn decode_upper_and_system() {
-        // Sign-extension of bit 31 in U-type immediates
         assert_eq!(
-            Instruction::new(0x800000b7), // lui x1, 0x80000
+            Instruction::new(0x800000b7),
             Instruction::Lui {
                 rd: 1,
                 imm: -0x8000_0000,
             }
         );
         assert_eq!(
-            Instruction::new(0x12345097), // auipc x1, 0x12345
+            Instruction::new(0x12345097),
             Instruction::Auipc {
                 rd: 1,
                 imm: 0x1234_5000,
@@ -1343,7 +1174,7 @@ mod test {
 
         for (raw, op, width) in cases {
             assert_eq!(
-                Instruction::r_type(raw, op, width),
+                Instruction::new(raw),
                 Instruction::AluRType {
                     rd: 1,
                     rs1: 2,
@@ -1351,7 +1182,7 @@ mod test {
                     op,
                     width,
                 }
-            )
+            );
         }
     }
 
@@ -1364,7 +1195,7 @@ mod test {
 
         for (raw, width) in loads {
             assert_eq!(
-                Instruction::float_load(raw, width),
+                Instruction::new(raw),
                 Instruction::FpuLoad {
                     rd: 5,
                     rs1: 6,
@@ -1381,7 +1212,7 @@ mod test {
 
         for (raw, width) in stores {
             assert_eq!(
-                Instruction::float_store(raw, width),
+                Instruction::new(raw),
                 Instruction::FpuStore {
                     rs1: 6,
                     rs2: 5,
@@ -1394,14 +1225,9 @@ mod test {
 
     #[test]
     fn test_float_type_r4_fused_instructions() {
-        // fmadd.s f1, f2, f3, f4  (rm = RNE = 0b000) -> 0x203100c3
+        // fmadd.s f1, f2, f3, f4 (rm = RNE = 0b000)
         assert_eq!(
-            Instruction::float_fused(
-                0x2031_00c3,
-                RoundingMode::Near,
-                FusedOp::Add,
-                FloatSize::Single
-            ),
+            Instruction::new(0x2031_00c3),
             Instruction::FpuFused {
                 rd: 1,
                 rs1: 2,
@@ -1413,14 +1239,9 @@ mod test {
             }
         );
 
-        // fmsub.d f10, f11, f12, f13  (rm = RTZ = 0b001) -> 0x6ac59547
+        // fmsub.d f10, f11, f12, f13 (rm = RTZ = 0b001)
         assert_eq!(
-            Instruction::float_fused(
-                0x6ac5_9547,
-                RoundingMode::Zero,
-                FusedOp::Sub,
-                FloatSize::Double
-            ),
+            Instruction::new(0x6ac5_9547),
             Instruction::FpuFused {
                 rd: 10,
                 rs1: 11,
@@ -1432,40 +1253,30 @@ mod test {
             }
         );
 
-        // fnmsub.s f5, f6, f7, f8  (rm = DYN = 0b111) -> 0x407372cb
+        // fnmsub.s f5, f6, f7, f8 (rm = DYN = 0b111)
         assert_eq!(
-            Instruction::float_fused(
-                0x4073_72cb,
-                RoundingMode::Dyn,
-                FusedOp::NegateAdd,
-                FloatSize::Single
-            ),
+            Instruction::new(0x4073_72cb),
             Instruction::FpuFused {
                 rd: 5,
                 rs1: 6,
                 rs2: 7,
                 rs3: 8,
                 rm: RoundingMode::Dyn,
-                op: FusedOp::NegateAdd,
+                op: FusedOp::NegateSub,
                 width: FloatSize::Single,
             }
         );
 
-        // fnmadd.d f20, f21, f22, f23  (rm = RDN = 0b010) -> 0xbb6aaa4f
+        // fnmadd.d f20, f21, f22, f23 (rm = RDN = 0b010)
         assert_eq!(
-            Instruction::float_fused(
-                0xbb6a_aa4f,
-                RoundingMode::Down,
-                FusedOp::NegateSub,
-                FloatSize::Double
-            ),
+            Instruction::new(0xbb6a_aa4f),
             Instruction::FpuFused {
                 rd: 20,
                 rs1: 21,
                 rs2: 22,
                 rs3: 23,
                 rm: RoundingMode::Down,
-                op: FusedOp::NegateSub,
+                op: FusedOp::NegateAdd,
                 width: FloatSize::Double,
             }
         );
@@ -1473,14 +1284,9 @@ mod test {
 
     #[test]
     fn float_type_non_fused_has_none_rs3() {
-        // fadd.s f3, f4, f5  (rm = RNE = 0b000) -> 0x005201d3
+        // fadd.s f3, f4, f5 (rm = RNE = 0b000)
         assert_eq!(
-            Instruction::float_arithmetic(
-                0x0052_01d3,
-                RoundingMode::Near,
-                FpuArithmeticOp::Add,
-                FloatSize::Single
-            ),
+            Instruction::new(0x0052_01d3),
             Instruction::FpuArithmetic {
                 rd: 3,
                 rs1: 4,
@@ -1491,9 +1297,9 @@ mod test {
             }
         );
 
-        // fsqrt.d f9, f10  (rm = RUP = 0b011) -> 0x5a0534d3
+        // fsqrt.d f9, f10 (rm = RUP = 0b011)
         assert_eq!(
-            Instruction::float_sqrt(0x5a05_34d3, RoundingMode::Up, FloatSize::Double),
+            Instruction::new(0x5a05_34d3),
             Instruction::Sqrt {
                 rd: 9,
                 rs1: 10,
@@ -1505,9 +1311,8 @@ mod test {
 
     #[test]
     fn float_load_positive_and_negative_immediates() {
-        // flw f2, 16(x10) -> 0x01052107
         assert_eq!(
-            Instruction::float_load(0x0105_2107, FloatSize::Single),
+            Instruction::new(0x0105_2107),
             Instruction::FpuLoad {
                 rd: 2,
                 rs1: 10,
@@ -1516,9 +1321,8 @@ mod test {
             }
         );
 
-        // fld f31, -64(x1) -> 0xfc00bf87
         assert_eq!(
-            Instruction::float_load(0xfc00_bf87, FloatSize::Double),
+            Instruction::new(0xfc00_bf87),
             Instruction::FpuLoad {
                 rd: 31,
                 rs1: 1,
@@ -1530,9 +1334,8 @@ mod test {
 
     #[test]
     fn float_store_positive_and_negative_immediates() {
-        // fsw f5, 24(x8) -> 0x00542c27
         assert_eq!(
-            Instruction::float_store(0x0054_2c27, FloatSize::Single),
+            Instruction::new(0x0054_2c27),
             Instruction::FpuStore {
                 rs1: 8,
                 rs2: 5,
@@ -1541,9 +1344,8 @@ mod test {
             }
         );
 
-        // fsd f14, -128(x2) -> 0xf8e13027
         assert_eq!(
-            Instruction::float_store(0xf8e1_3027, FloatSize::Double),
+            Instruction::new(0xf8e1_3027),
             Instruction::FpuStore {
                 rs1: 2,
                 rs2: 14,
@@ -1556,23 +1358,24 @@ mod test {
     #[test]
     fn decode_load_reserved_all() {
         let cases = [
-            (0x100322af, DataSize::Word),       // lr.w      x5, (x6)
-            (0x140322af, DataSize::Word),       // lr.w.aq   x5, (x6)
-            (0x120322af, DataSize::Word),       // lr.w.rl   x5, (x6)
-            (0x160322af, DataSize::Word),       // lr.w.aqrl x5, (x6)
-            (0x100332af, DataSize::DoubleWord), // lr.d      x5, (x6)
-            (0x140332af, DataSize::DoubleWord), // lr.d.aq   x5, (x6)
-            (0x120332af, DataSize::DoubleWord), // lr.d.rl   x5, (x6)
-            (0x160332af, DataSize::DoubleWord), // lr.d.aqrl x5, (x6)
+            (0x100322af, DataSize::Word, Ordering::Relaxed), // lr.w      x5, (x6)
+            (0x140322af, DataSize::Word, Ordering::Acquire), // lr.w.aq   x5, (x6)
+            (0x120322af, DataSize::Word, Ordering::Release), // lr.w.rl   x5, (x6)
+            (0x160322af, DataSize::Word, Ordering::SeqCst),  // lr.w.aqrl x5, (x6)
+            (0x100332af, DataSize::DoubleWord, Ordering::Relaxed), // lr.d      x5, (x6)
+            (0x140332af, DataSize::DoubleWord, Ordering::Acquire), // lr.d.aq   x5, (x6)
+            (0x120332af, DataSize::DoubleWord, Ordering::Release), // lr.d.rl   x5, (x6)
+            (0x160332af, DataSize::DoubleWord, Ordering::SeqCst), // lr.d.aqrl x5, (x6)
         ];
 
-        for (raw, size) in cases {
+        for (raw, size, ordering) in cases {
             assert_eq!(
                 Instruction::new(raw),
                 Instruction::LoadReserved {
                     rd: 5,
                     rs1: 6,
                     size,
+                    ordering,
                 }
             );
         }
@@ -1581,17 +1384,17 @@ mod test {
     #[test]
     fn decode_store_conditional_all() {
         let cases = [
-            (0x187322af, DataSize::Word),       // sc.w      x5, x7, (x6)
-            (0x1c7322af, DataSize::Word),       // sc.w.aq   x5, x7, (x6)
-            (0x1a7322af, DataSize::Word),       // sc.w.rl   x5, x7, (x6)
-            (0x1e7322af, DataSize::Word),       // sc.w.aqrl x5, x7, (x6)
-            (0x187332af, DataSize::DoubleWord), // sc.d      x5, x7, (x6)
-            (0x1c7332af, DataSize::DoubleWord), // sc.d.aq   x5, x7, (x6)
-            (0x1a7332af, DataSize::DoubleWord), // sc.d.rl   x5, x7, (x6)
-            (0x1e7332af, DataSize::DoubleWord), // sc.d.aqrl x5, x7, (x6)
+            (0x187322af, DataSize::Word, Ordering::Relaxed), // sc.w      x5, x7, (x6)
+            (0x1c7322af, DataSize::Word, Ordering::Acquire), // sc.w.aq   x5, x7, (x6)
+            (0x1a7322af, DataSize::Word, Ordering::Release), // sc.w.rl   x5, x7, (x6)
+            (0x1e7322af, DataSize::Word, Ordering::SeqCst),  // sc.w.aqrl x5, x7, (x6)
+            (0x187332af, DataSize::DoubleWord, Ordering::Relaxed), // sc.d      x5, x7, (x6)
+            (0x1c7332af, DataSize::DoubleWord, Ordering::Acquire), // sc.d.aq   x5, x7, (x6)
+            (0x1a7332af, DataSize::DoubleWord, Ordering::Release), // sc.d.rl   x5, x7, (x6)
+            (0x1e7332af, DataSize::DoubleWord, Ordering::SeqCst), // sc.d.aqrl x5, x7, (x6)
         ];
 
-        for (raw, size) in cases {
+        for (raw, size, ordering) in cases {
             assert_eq!(
                 Instruction::new(raw),
                 Instruction::StoreConditional {
@@ -1599,8 +1402,73 @@ mod test {
                     rs1: 6,
                     rs2: 7,
                     size,
+                    ordering,
                 }
             );
         }
+    }
+
+    #[test]
+    fn decode_amo_all() {
+        let cases = [
+            (0x007322af, WordSize::Single, Ordering::Relaxed, AmoOp::Add), // amoadd.w
+            (0x007332af, WordSize::Double, Ordering::Relaxed, AmoOp::Add), // amoadd.d
+            (0x087322af, WordSize::Single, Ordering::Relaxed, AmoOp::Swap), // amoswap.w
+            (0x087332af, WordSize::Double, Ordering::Relaxed, AmoOp::Swap), // amoswap.d
+            (0x207322af, WordSize::Single, Ordering::Relaxed, AmoOp::Xor), // amoxor.w
+            (0x207332af, WordSize::Double, Ordering::Relaxed, AmoOp::Xor), // amoxor.d
+            (0x407322af, WordSize::Single, Ordering::Relaxed, AmoOp::Or),  // amoor.w
+            (0x407332af, WordSize::Double, Ordering::Relaxed, AmoOp::Or),  // amoor.d
+            (0x607322af, WordSize::Single, Ordering::Relaxed, AmoOp::And), // amoand.w
+            (0x607332af, WordSize::Double, Ordering::Relaxed, AmoOp::And), // amoand.d
+            (0x807322af, WordSize::Single, Ordering::Relaxed, AmoOp::Min), // amomin.w
+            (0x807332af, WordSize::Double, Ordering::Relaxed, AmoOp::Min), // amomin.d
+            (0xa07322af, WordSize::Single, Ordering::Relaxed, AmoOp::Max), // amomax.w
+            (0xa07332af, WordSize::Double, Ordering::Relaxed, AmoOp::Max), // amomax.d
+            (0xc07322af, WordSize::Single, Ordering::Relaxed, AmoOp::MinU), // amominu.w
+            (0xc07332af, WordSize::Double, Ordering::Relaxed, AmoOp::MinU), // amominu.d
+            (0xe07322af, WordSize::Single, Ordering::Relaxed, AmoOp::MaxU), // amomaxu.w
+            (0xe07332af, WordSize::Double, Ordering::Relaxed, AmoOp::MaxU), // amomaxu.d
+            // Ordering combinations on AMO instructions
+            (0x047322af, WordSize::Single, Ordering::Acquire, AmoOp::Add), // amoadd.w.aq
+            (0x027322af, WordSize::Single, Ordering::Release, AmoOp::Add), // amoadd.w.rl
+            (0x067322af, WordSize::Single, Ordering::SeqCst, AmoOp::Add),  // amoadd.w.aqrl
+            (0x0e7332af, WordSize::Double, Ordering::SeqCst, AmoOp::Swap), // amoswap.d.aqrl
+        ];
+
+        for (raw, width, ordering, op) in cases {
+            assert_eq!(
+                Instruction::new(raw),
+                Instruction::Atomic {
+                    rd: 5,
+                    rs1: 6,
+                    rs2: 7,
+                    width,
+                    ordering,
+                    op,
+                }
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported instruction")]
+    fn decode_lr_with_nonzero_rs2_panics() {
+        // lr.w requires rs2 == 0; encoding rs2 = x1 must be rejected
+        Instruction::new(0x101322af);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported instruction")]
+    fn decode_invalid_amo_funct5_panics() {
+        // funct5 = 0x05 is not a valid A-extension instruction
+        Instruction::new(0x287322af);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported instruction")]
+    fn decode_invalid_amo_width_panics() {
+        // funct3 = 0x1 (16-bit) is invalid on opcode 0b0101111
+        Instruction::new(0x007312af);
     }
 }
