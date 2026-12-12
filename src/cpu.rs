@@ -2,8 +2,8 @@ use crate::{
     data_memory::{AddrError, DataMemory, DataSize, SignExtend},
     fpu::{FloatSize, Fpu},
     instruction_memory::{
-        AluOp, AmoOp, Condition, FetchError, Instruction, InstructionLoadError, InstructionMemory,
-        WordSize,
+        AluOp, AmoOp, Condition, CsrOp, CsrSource, FetchError, Instruction, InstructionLoadError,
+        InstructionMemory, WordSize,
     },
     register_file::RegisterFile,
 };
@@ -885,6 +885,62 @@ impl Cpu {
                 self.reservation_set = None;
                 self.register_file.write(rd, old);
             }
+            Instruction::Csr {
+                rd,
+                source,
+                csr,
+                op,
+            } => {
+                let illegal = CpuStepError::IllegalInstruction {
+                    instruction,
+                    pc: self.pc,
+                };
+
+                let value = match source {
+                    CsrSource::Register(rs1) => self.register_file.read(rs1),
+                    CsrSource::Imm(imm) => imm as _,
+                };
+
+                match op {
+                    CsrOp::Write => {
+                        let old_csr = if rd != RegisterFile::ZERO {
+                            Some(self.read_csr(csr).ok_or(illegal)?)
+                        } else {
+                            None
+                        };
+
+                        if !self.write_csr(csr, value) {
+                            return Err(illegal);
+                        }
+
+                        if let Some(old_csr) = old_csr {
+                            self.register_file.write(rd, old_csr);
+                        }
+                    }
+                    CsrOp::Set | CsrOp::Clear => {
+                        let old_csr = self.read_csr(csr).ok_or(illegal)?;
+
+                        let should_write = match source {
+                            CsrSource::Register(reg) => reg != RegisterFile::ZERO,
+                            CsrSource::Imm(imm) => imm != 0,
+                        };
+
+                        if should_write {
+                            let new_val = match op {
+                                CsrOp::Set => value | old_csr,
+                                CsrOp::Clear => !value & old_csr,
+                                CsrOp::Write => unreachable!(),
+                            };
+
+                            if !self.write_csr(csr, new_val) {
+                                return Err(illegal);
+                            }
+                        }
+
+                        self.register_file.write(rd, old_csr);
+                    }
+                }
+            }
         }
 
         self.pc = next_pc;
@@ -1196,5 +1252,185 @@ mod test {
 
         let mut cpu = Cpu::from_elf(&elf, 1 << 16).unwrap();
         assert_eq!(cpu.run().unwrap(), ExecutionResult::Exit(42));
+    }
+
+    const CSR_FFLAGS: u16 = 0x001;
+    const CSR_FRM: u16 = 0x002;
+    const CSR_FCSR: u16 = 0x003;
+    const CSR_INVALID: u16 = 0x999;
+
+    fn encode_csr(csr: u16, src: u8, funct3: u8, rd: u8) -> u32 {
+        ((u32::from(csr) & 0xfff) << 20)
+            | ((u32::from(src) & 0x1f) << 15)
+            | ((u32::from(funct3) & 0x7) << 12)
+            | ((u32::from(rd) & 0x1f) << 7)
+            | 0x73
+    }
+
+    fn csrrw(rd: u8, csr: u16, rs1: u8) -> u32 {
+        encode_csr(csr, rs1, 0b001, rd)
+    }
+    fn csrrs(rd: u8, csr: u16, rs1: u8) -> u32 {
+        encode_csr(csr, rs1, 0b010, rd)
+    }
+    fn csrrc(rd: u8, csr: u16, rs1: u8) -> u32 {
+        encode_csr(csr, rs1, 0b011, rd)
+    }
+    fn csrrwi(rd: u8, csr: u16, uimm: u8) -> u32 {
+        encode_csr(csr, uimm, 0b101, rd)
+    }
+    fn csrrsi(rd: u8, csr: u16, uimm: u8) -> u32 {
+        encode_csr(csr, uimm, 0b110, rd)
+    }
+    fn csrrci(rd: u8, csr: u16, uimm: u8) -> u32 {
+        encode_csr(csr, uimm, 0b111, rd)
+    }
+
+    #[test]
+    fn csr_fcsr_aliasing_and_upper_bit_masking() {
+        let program = [
+            csrrw(2, CSR_FCSR, 1), // fcsr = x1 & 0xff (0x6a -> frm=3, fflags=0x0a), x2 = old (0)
+            csrrs(3, CSR_FRM, 0),  // x3 = frm (3)
+            csrrs(4, CSR_FFLAGS, 0), // x4 = fflags (0x0a)
+            csrrwi(5, CSR_FRM, 0b11101), // frm = 0b101 (5), fflags unchanged, x5 = 3
+            csrrwi(6, CSR_FFLAGS, 0x1f), // fflags = 0x1f, frm unchanged, x6 = 0x0a
+            csrrs(7, CSR_FCSR, 0), // x7 = (5 << 5) | 0x1f = 0xbf
+            // With frm == 5, writing 0xFFFF to fflags must mask to 0x1f and leave frm == 5
+            csrrw(0, CSR_FFLAGS, 8), // x8 = 0xFFFF
+            csrrs(9, CSR_FCSR, 0),   // assert x9 == 0xbf (not 0xff)
+        ];
+        let mut cpu = Cpu::new(&program, 0, 0, 1024).unwrap();
+        // Upper 56 bits must be masked off on write
+        cpu.register_file.write(1, 0xFFFF_FFFF_FFFF_FF6A);
+
+        for _ in 0..program.len() {
+            cpu.step().unwrap();
+        }
+
+        assert_eq!(cpu.register_file.read(2), 0x00);
+        assert_eq!(cpu.register_file.read(3), 0b011);
+        assert_eq!(cpu.register_file.read(4), 0x0a);
+        assert_eq!(cpu.register_file.read(5), 0b011);
+        assert_eq!(cpu.register_file.read(6), 0x0a);
+        assert_eq!(cpu.register_file.read(7), 0xbf);
+    }
+
+    #[test]
+    fn csrrw_atomic_swap_when_rd_equals_rs1() {
+        let program = [
+            csrrwi(0, CSR_FCSR, 0x15), // seed fcsr = 0x15
+            csrrw(1, CSR_FCSR, 1),     // swap x1 (0x42) and fcsr (0x15)
+            csrrs(2, CSR_FCSR, 0),     // verify fcsr == 0x42
+        ];
+        let mut cpu = Cpu::new(&program, 0, 0, 1024).unwrap();
+        cpu.register_file.write(1, 0x42);
+
+        for _ in 0..program.len() {
+            cpu.step().unwrap();
+        }
+
+        assert_eq!(cpu.register_file.read(1), 0x15);
+        assert_eq!(cpu.register_file.read(2), 0x42);
+    }
+
+    #[test]
+    fn csrrw_with_rd_zero_still_writes_and_validates() {
+        let program = [
+            csrrw(0, CSR_FCSR, 1),    // csrw fcsr, x1 -> must write even though rd == x0
+            csrrs(2, CSR_FCSR, 0),    // verify write took effect
+            csrrw(0, CSR_INVALID, 1), // invalid CSR must still trap when rd == x0
+        ];
+        let mut cpu = Cpu::new(&program, 0, 0, 1024).unwrap();
+        cpu.register_file.write(1, 0x33);
+
+        cpu.step().unwrap();
+        cpu.step().unwrap();
+        assert_eq!(cpu.register_file.read(0), 0);
+        assert_eq!(cpu.register_file.read(2), 0x33);
+
+        assert!(matches!(
+            cpu.step(),
+            Err(CpuStepError::IllegalInstruction { .. })
+        ));
+    }
+
+    #[test]
+    fn csrrs_and_csrrc_bit_operations() {
+        let program = [
+            csrrsi(1, CSR_FFLAGS, 0b10101), // x1 = 0x00, fflags = 0x15
+            csrrci(2, CSR_FFLAGS, 0b00110), // x2 = 0x15, fflags = 0x11
+            csrrs(4, CSR_FCSR, 3),          // x4 = 0x11, fcsr = 0x11 | 0x68 = 0x79
+            csrrc(6, CSR_FCSR, 5),          // x6 = 0x79, fcsr = 0x79 & !0x50 = 0x29
+            csrrs(7, CSR_FCSR, 0),          // x7 = 0x29
+        ];
+        let mut cpu = Cpu::new(&program, 0, 0, 1024).unwrap();
+        cpu.register_file.write(3, 0x68);
+        cpu.register_file.write(5, 0x50);
+
+        for _ in 0..program.len() {
+            cpu.step().unwrap();
+        }
+
+        assert_eq!(cpu.register_file.read(1), 0x00);
+        assert_eq!(cpu.register_file.read(2), 0x15);
+        assert_eq!(cpu.register_file.read(4), 0x11);
+        assert_eq!(cpu.register_file.read(6), 0x79);
+        assert_eq!(cpu.register_file.read(7), 0x29);
+    }
+
+    #[test]
+    fn csrrs_and_csrrc_always_read_even_with_rd_and_source_zero() {
+        // Even with rd == x0 and rs1 == x0 (or imm == 0), ReadSet/ReadClear must
+        // still perform the CSR read and trap on unimplemented CSRs.
+        let cases = [
+            csrrs(0, CSR_INVALID, 0),
+            csrrc(0, CSR_INVALID, 0),
+            csrrsi(0, CSR_INVALID, 0),
+            csrrci(0, CSR_INVALID, 0),
+        ];
+
+        for instr in cases {
+            let mut cpu = Cpu::new(&[instr], 0, 0, 1024).unwrap();
+            assert!(matches!(
+                cpu.step(),
+                Err(CpuStepError::IllegalInstruction { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn invalid_csr_trap_does_not_clobber_rd_or_advance_pc() {
+        let program = [csrrw(1, CSR_INVALID, 2)];
+        let mut cpu = Cpu::new(&program, 0, 0, 1024).unwrap();
+        cpu.register_file.write(1, 0xDEAD_BEEF);
+        cpu.register_file.write(2, 0x1234);
+
+        assert!(matches!(
+            cpu.step(),
+            Err(CpuStepError::IllegalInstruction { pc: 0, .. })
+        ));
+        assert_eq!(cpu.register_file.read(1), 0xDEAD_BEEF);
+        assert_eq!(cpu.pc, 0);
+    }
+
+    #[test]
+    fn writing_reserved_frm_succeeds_then_traps_on_dyn_fp_op() {
+        // fadd.s f0, f1, f2 with rm = DYN (0b111)
+        let fadd_s_dyn = (2 << 20) | (1 << 15) | (0b111 << 12) | 0x53;
+        let program = [
+            csrrwi(0, CSR_FRM, 0b101), // reserved frm is legal to write via CSR
+            csrrs(1, CSR_FRM, 0),      // reads back as 5
+            fadd_s_dyn,                // traps when DYN consumes reserved frm
+        ];
+        let mut cpu = Cpu::new(&program, 0, 0, 1024).unwrap();
+
+        cpu.step().unwrap();
+        cpu.step().unwrap();
+        assert_eq!(cpu.register_file.read(1), 0b101);
+
+        assert!(matches!(
+            cpu.step(),
+            Err(CpuStepError::IllegalInstruction { .. })
+        ));
     }
 }

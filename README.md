@@ -3,12 +3,12 @@
 ## Extensions
 
 - [x] Zifencei
+- [x] Zicsr
 - [x] M
 - [x] F
 - [x] D
 - [x] A
 - [ ] C
-- [ ] Zicsr
 - [ ] Linux syscalls
 - [ ] Dynamic linking
 

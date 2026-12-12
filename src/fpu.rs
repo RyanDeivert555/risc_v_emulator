@@ -341,7 +341,6 @@ impl Fpu {
             0x001 => Some(u64::from(self.fcsr & 0b11111)), // flags
             0x002 => Some(u64::from((self.fcsr >> 5) & 0b111)), // rounding mode
             0x003 => Some(u64::from(self.fcsr & 0b1111_1111)), // round mode + flags
-
             _ => None,
         }
     }

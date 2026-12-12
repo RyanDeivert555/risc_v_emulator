@@ -103,6 +103,19 @@ pub enum FpuCompare {
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum CsrOp {
+    Write,
+    Set,
+    Clear,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum CsrSource {
+    Register(u8),
+    Imm(u8),
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Instruction {
     AluRType {
         rd: u8,
@@ -278,6 +291,12 @@ pub enum Instruction {
         ordering: Ordering,
         op: AmoOp,
     },
+    Csr {
+        rd: u8,
+        source: CsrSource,
+        csr: u16,
+        op: CsrOp,
+    },
 }
 
 fn bits(value: u32, start: u32, end: u32) -> u32 {
@@ -332,6 +351,10 @@ fn ordering(value: u32) -> Ordering {
         0b11 => Ordering::SeqCst,
         _ => unreachable!(),
     }
+}
+
+fn csr(value: u32) -> u16 {
+    (value >> 20) as _
 }
 
 fn i_type_imm(value: u32) -> i64 {
@@ -501,7 +524,8 @@ impl Instruction {
             0b1110011 => match instr {
                 0x0000_0073 => Self::ECall,
                 0x0010_0073 => Self::EBreak,
-                _ => unsupported(instr),
+                // Zicsr
+                _ => Self::decode_csr(instr, f3),
             },
 
             // Load-FP / Store-FP
@@ -732,6 +756,21 @@ impl Instruction {
         }
     }
 
+    fn decode_csr(instr: u32, f3: u8) -> Self {
+        let rs1 = rs1(instr);
+        let imm = rs1 & 0x1f;
+
+        match f3 {
+            0x1 => Self::csr(instr, CsrSource::Register(rs1), CsrOp::Write),
+            0x2 => Self::csr(instr, CsrSource::Register(rs1), CsrOp::Set),
+            0x3 => Self::csr(instr, CsrSource::Register(rs1), CsrOp::Clear),
+            0x5 => Self::csr(instr, CsrSource::Imm(imm), CsrOp::Write),
+            0x6 => Self::csr(instr, CsrSource::Imm(imm), CsrOp::Set),
+            0x7 => Self::csr(instr, CsrSource::Imm(imm), CsrOp::Clear),
+            _ => unsupported(instr),
+        }
+    }
+
     #[allow(unused)]
     pub fn from_bytes(bytes: [u8; 4]) -> Self {
         Self::new(u32::from_le_bytes(bytes))
@@ -858,6 +897,15 @@ impl Instruction {
             rs2: rs2(instruction),
             width,
             ordering: ordering(instruction),
+            op,
+        }
+    }
+
+    fn csr(instruction: u32, source: CsrSource, op: CsrOp) -> Self {
+        Self::Csr {
+            rd: rd(instruction),
+            source,
+            csr: csr(instruction),
             op,
         }
     }
