@@ -253,7 +253,6 @@ impl Cpu {
         Self::build(instruction_memory, pc, data_memory, ram_size)
     }
 
-    #[allow(unused)]
     pub fn from_flat_binary(bytes: &[u8], ram_size: u64) -> Result<Self, CpuCreationError> {
         let instruction_memory = InstructionMemory::from_bytes(bytes, 0)?;
         let data_memory = DataMemory::new(ram_size);
@@ -262,129 +261,138 @@ impl Cpu {
     }
 
     pub fn from_elf(elf: &[u8], ram_size: u64) -> Result<Self, CpuCreationError> {
-        fn validate_bytes(
-            bytes: &[u8],
-            range: std::ops::Range<usize>,
-            target: &[u8],
-        ) -> Result<(), CpuCreationError> {
-            let section = bytes.get(range).ok_or(CpuCreationError::InvalidElf)?;
+        const PT_LOAD: u32 = 1;
+        const PF_X: u32 = 0x1;
 
-            if section == target {
-                Ok(())
-            } else {
-                Err(CpuCreationError::InvalidElf)
-            }
+        const EF_RISCV_FLOAT_ABI_MASK: u32 = 0x0006;
+        const EF_RISCV_FLOAT_ABI_QUAD: u32 = 0x0006;
+        const EF_RISCV_RVE: u32 = 0x0008;
+        const EF_RISCV_KNOWN_MASK: u32 = 0x001f;
+
+        fn read_u16(bytes: &[u8], off: usize) -> Result<u16, CpuCreationError> {
+            let s = bytes
+                .get(off..off + 2)
+                .ok_or(CpuCreationError::InvalidElf)?;
+
+            Ok(u16::from_le_bytes([s[0], s[1]]))
         }
 
-        fn validate_byte(bytes: &[u8], index: usize, target: u8) -> Result<(), CpuCreationError> {
-            let section = bytes.get(index).ok_or(CpuCreationError::InvalidElf)?;
+        fn read_u32(bytes: &[u8], off: usize) -> Result<u32, CpuCreationError> {
+            let s = bytes
+                .get(off..off + 4)
+                .ok_or(CpuCreationError::InvalidElf)?;
 
-            if *section == target {
-                Ok(())
-            } else {
-                Err(CpuCreationError::InvalidElf)
-            }
+            Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         }
 
-        // https://en.wikipedia.org/wiki/Executable_and_Linkable_Format
-        // ELF64 headers are at least 64 bytes
+        fn read_u64(bytes: &[u8], off: usize) -> Result<u64, CpuCreationError> {
+            let s = bytes
+                .get(off..off + 8)
+                .ok_or(CpuCreationError::InvalidElf)?;
+
+            Ok(u64::from_le_bytes([
+                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+            ]))
+        }
+
+        // ELF64 header is 64 bytes
         if elf.len() < 64 {
             return Err(CpuCreationError::InvalidElf);
         }
 
-        // ELF magic header
-        validate_bytes(elf, 0..4, &[0x7f, 0x45, 0x4c, 0x46])?;
-        // 64-bit elf
-        validate_byte(elf, 4, 2)?;
-        // little endian
-        validate_byte(elf, 5, 1)?;
-        // executable
-        validate_bytes(elf, 0x10..0x12, &0x02u16.to_le_bytes())?;
-        // RISC-V arch
-        validate_bytes(elf, 0x12..0x14, &0xf3u16.to_le_bytes())?;
-        // we know it is a valid 64-bit ELF executable now, treat it as such
-        let pc = u64::from_le_bytes(elf[0x18..0x20].try_into().unwrap());
-        let program_header_offset =
-            u64::from_le_bytes(elf[0x20..0x28].try_into().unwrap()) as usize;
-        let program_header_size = u16::from_le_bytes(elf[0x36..0x38].try_into().unwrap()) as usize;
-        let program_header_count = u16::from_le_bytes(elf[0x38..0x3a].try_into().unwrap()) as usize;
-
-        // TODO: check e_flags, C extension sets it
-
-        let data_memory = DataMemory::new(ram_size);
-        let mut code: &[u8] = &[];
-        let mut code_virtual_address = 0;
-
-        if program_header_size < 56 {
+        // e_ident: magic, ELFCLASS64, ELFDATA2LSB, EV_CURRENT
+        if &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 || elf[6] != 1 {
             return Err(CpuCreationError::InvalidElf);
         }
 
-        // TODO: account for multiple executable segments, IM needs multiple code segments
+        // ET_EXEC (2), EM_RISCV (243), EV_CURRENT (1)
+        if read_u16(elf, 0x10)? != 2 || read_u16(elf, 0x12)? != 0xf3 || read_u32(elf, 0x14)? != 1 {
+            return Err(CpuCreationError::InvalidElf);
+        }
+
+        let e_flags = read_u32(elf, 0x30)?;
+        if (e_flags & !EF_RISCV_KNOWN_MASK) != 0
+            || (e_flags & EF_RISCV_RVE) != 0
+            || (e_flags & EF_RISCV_FLOAT_ABI_MASK) == EF_RISCV_FLOAT_ABI_QUAD
+        {
+            return Err(CpuCreationError::InvalidElf);
+        }
+
+        let pc = read_u64(elf, 0x18)?;
+        if !pc.is_multiple_of(2) {
+            return Err(CpuCreationError::InvalidElf);
+        }
+
+        let ph_offset =
+            usize::try_from(read_u64(elf, 0x20)?).map_err(|_| CpuCreationError::InvalidElf)?;
+        let ph_size = usize::from(read_u16(elf, 0x36)?);
+        let ph_count = usize::from(read_u16(elf, 0x38)?);
+
+        if ph_count == 0 || ph_size < 56 {
+            return Err(CpuCreationError::InvalidElf);
+        }
+
+        let data_memory = DataMemory::new(ram_size);
+        let mut code_segment: Option<(&[u8], u64)> = None;
         let mut valid_pc = false;
 
-        for i in 0..program_header_count {
-            let header_start = program_header_offset
-                .checked_add(i * program_header_size)
+        for i in 0..ph_count {
+            let header_start = i
+                .checked_mul(ph_size)
+                .and_then(|off| ph_offset.checked_add(off))
                 .ok_or(CpuCreationError::InvalidElf)?;
             let header_end = header_start
-                .checked_add(56)
+                .checked_add(ph_size)
                 .ok_or(CpuCreationError::InvalidElf)?;
-            let program_header = elf
+            let ph = elf
                 .get(header_start..header_end)
                 .ok_or(CpuCreationError::InvalidElf)?;
 
-            // Valid program header, treat it as such
-            let ty = u32::from_le_bytes(program_header[0..4].try_into().unwrap());
-            // Skip non-loadable segments
-            if ty != 1 {
+            if read_u32(ph, 0x00)? != PT_LOAD {
                 continue;
             }
 
-            let flags = u32::from_le_bytes(program_header[0x04..0x08].try_into().unwrap());
-            let segment_start =
-                u64::from_le_bytes(program_header[0x08..0x10].try_into().unwrap()) as usize;
-            let virtual_address =
-                u64::from_le_bytes(program_header[0x10..0x18].try_into().unwrap());
-            let segment_size =
-                u64::from_le_bytes(program_header[0x20..0x28].try_into().unwrap()) as usize;
-            let memory_size =
-                u64::from_le_bytes(program_header[0x28..0x30].try_into().unwrap()) as usize;
+            let flags = read_u32(ph, 0x04)?;
+            let file_offset =
+                usize::try_from(read_u64(ph, 0x08)?).map_err(|_| CpuCreationError::InvalidElf)?;
+            let vaddr = read_u64(ph, 0x10)?;
+            let file_size_u64 = read_u64(ph, 0x20)?;
+            let mem_size = read_u64(ph, 0x28)?;
 
-            if segment_size > memory_size {
+            if file_size_u64 > mem_size {
                 return Err(CpuCreationError::InvalidElf);
             }
 
-            let segment_end = segment_start
-                .checked_add(segment_size)
+            let file_size =
+                usize::try_from(file_size_u64).map_err(|_| CpuCreationError::InvalidElf)?;
+            let file_end = file_offset
+                .checked_add(file_size)
                 .ok_or(CpuCreationError::InvalidElf)?;
             let segment_data = elf
-                .get(segment_start..segment_end)
+                .get(file_offset..file_end)
                 .ok_or(CpuCreationError::InvalidElf)?;
 
-            // load code
-            if flags & 0x1 != 0 {
-                if !virtual_address.is_multiple_of(4) {
-                    return Err(CpuCreationError::InvalidElf);
-                }
-                if !pc.is_multiple_of(4) {
+            if flags & PF_X != 0 {
+                // Reject multiple executable segments until InstructionMemory supports Vec<Segment>
+                if code_segment.is_some() || !vaddr.is_multiple_of(2) {
                     return Err(CpuCreationError::InvalidElf);
                 }
 
-                if virtual_address <= pc
-                    && pc < virtual_address.saturating_add(segment_data.len() as _)
-                {
+                let aligned_len = segment_data.len() & !1;
+                let code_end = vaddr
+                    .checked_add(aligned_len as u64)
+                    .ok_or(CpuCreationError::InvalidElf)?;
+
+                if vaddr <= pc && pc < code_end {
                     valid_pc = true;
                 }
 
-                code_virtual_address = virtual_address;
-                // Truncate unaligned bytes
-                let aligned_len = segment_data.len() & !3;
-                code = &segment_data[..aligned_len];
+                code_segment = Some((&segment_data[..aligned_len], vaddr));
             }
 
-            if memory_size > 0 {
-                let end_addr = virtual_address
-                    .checked_add(memory_size as u64)
+            if mem_size > 0 {
+                let end_addr = vaddr
+                    .checked_add(mem_size)
                     .ok_or(CpuCreationError::InvalidElf)?;
                 if end_addr > ram_size {
                     return Err(CpuCreationError::OutOfRam {
@@ -393,33 +401,35 @@ impl Cpu {
                     });
                 }
 
-                data_memory
-                    .write_bytes(virtual_address, segment_data)
-                    .map_err(|_| CpuCreationError::OutOfRam {
-                        current: ram_size,
-                        required: virtual_address.saturating_add(memory_size as _),
+                if !segment_data.is_empty() {
+                    data_memory.write_bytes(vaddr, segment_data).map_err(|_| {
+                        CpuCreationError::OutOfRam {
+                            current: ram_size,
+                            required: end_addr,
+                        }
                     })?;
+                }
 
-                let bss_size = memory_size - segment_size;
-
+                let bss_size = mem_size - file_size_u64;
                 if bss_size > 0 {
-                    let bss_addr = virtual_address
-                        .checked_add(segment_size as _)
+                    let bss_addr = vaddr
+                        .checked_add(file_size_u64)
                         .ok_or(CpuCreationError::InvalidElf)?;
-
+                    let bss_len =
+                        usize::try_from(bss_size).map_err(|_| CpuCreationError::InvalidElf)?;
                     data_memory
-                        .zero_bytes(bss_addr, bss_size as _)
+                        .zero_bytes(bss_addr, bss_len as _)
                         .map_err(|_| CpuCreationError::InvalidElf)?;
                 }
             }
         }
 
-        // We need an executable segment loaded at this point
+        let (code, code_vaddr) = code_segment.ok_or(CpuCreationError::InvalidElf)?;
         if code.is_empty() || !valid_pc {
             return Err(CpuCreationError::InvalidElf);
         }
 
-        let instruction_memory = InstructionMemory::from_bytes(code, code_virtual_address)?;
+        let instruction_memory = InstructionMemory::from_bytes(code, code_vaddr)?;
 
         Self::build(instruction_memory, pc, data_memory, ram_size)
     }
@@ -1238,8 +1248,10 @@ mod test {
         elf[0..4].copy_from_slice(b"\x7fELF");
         elf[4] = 2; // ELFCLASS64
         elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EI_VERSION (EV_CURRENT)
         elf[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
         elf[0x12..0x14].copy_from_slice(&0xf3u16.to_le_bytes()); // EM_RISCV
+        elf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // e_version (EV_CURRENT)
         elf[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes()); // e_entry
         elf[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
         elf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
