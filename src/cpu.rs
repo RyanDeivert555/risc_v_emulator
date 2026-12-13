@@ -535,7 +535,7 @@ impl Cpu {
 
                 if branch {
                     let target = self.pc.wrapping_add(imm.cast_unsigned());
-                    if !target.is_multiple_of(4) {
+                    if !target.is_multiple_of(2) {
                         return Err(FetchError::Misaligned { pc: target }.into());
                     }
 
@@ -544,7 +544,7 @@ impl Cpu {
             }
             Instruction::Jal { rd, imm } => {
                 let target = self.pc.wrapping_add(imm.cast_unsigned());
-                if !target.is_multiple_of(4) {
+                if !target.is_multiple_of(2) {
                     return Err(FetchError::Misaligned { pc: target }.into());
                 }
 
@@ -557,7 +557,7 @@ impl Cpu {
                     .read(rs1)
                     .wrapping_add(imm.cast_unsigned())
                     & !1;
-                if !target.is_multiple_of(4) {
+                if !target.is_multiple_of(2) {
                     return Err(FetchError::Misaligned { pc: target }.into());
                 }
 
@@ -1438,5 +1438,132 @@ mod test {
             cpu.step(),
             Err(CpuStepError::IllegalInstruction { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod rv64gc_elf_test {
+    use super::*;
+
+    fn write_phdr(buf: &mut [u8], flags: u32, offset: u64, vaddr: u64, size: u64) {
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[4..8].copy_from_slice(&flags.to_le_bytes());
+        buf[8..16].copy_from_slice(&offset.to_le_bytes());
+        buf[16..24].copy_from_slice(&vaddr.to_le_bytes());
+        buf[24..32].copy_from_slice(&vaddr.to_le_bytes()); // p_paddr
+        buf[32..40].copy_from_slice(&size.to_le_bytes()); // p_filesz
+        buf[40..48].copy_from_slice(&size.to_le_bytes()); // p_memsz
+        buf[48..56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+    }
+
+    fn build_rv64_elf(text_vaddr: u64, data_vaddr: u64, text: &[u8], data_size: usize) -> Vec<u8> {
+        let mut elf = vec![0u8; 0x2000 + data_size];
+
+        // 64-byte ELF64 header (little-endian, ET_EXEC, EM_RISCV)
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        elf[24..32].copy_from_slice(&text_vaddr.to_le_bytes()); // e_entry
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[48..52].copy_from_slice(&0x5u32.to_le_bytes()); // e_flags (RVC | D-ABI)
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+        write_phdr(&mut elf[64..120], 5, 0x1000, text_vaddr, text.len() as u64); // PF_R | PF_X
+        write_phdr(&mut elf[120..176], 6, 0x2000, data_vaddr, data_size as u64); // PF_R | PF_W
+
+        elf[0x1000..0x1000 + text.len()].copy_from_slice(text);
+        elf
+    }
+
+    #[test]
+    fn elf_rv64gc_all_extensions_end_to_end() {
+        let mut code = Vec::new();
+        let emit32 = |buf: &mut Vec<u8>, w: u32| buf.extend_from_slice(&w.to_le_bytes());
+        let emit16 = |buf: &mut Vec<u8>, h: u16| buf.extend_from_slice(&h.to_le_bytes());
+
+        // --- RV64I + RV64C (mixed 16/32-bit, straddling 2-byte boundaries) ---
+        emit32(&mut code, 0x0000_2a37); // 0x1000: lui    x20, 2             -> x20 = 0x2000 (.data)
+        emit16(&mut code, 0x42a9); // 0x1004: c.li   x5, 10             -> x5  = 10
+        emit32(&mut code, 0xffd2_8313); // 0x1006: addi   x6, x5, -3         -> x6  = 7 (2-byte aligned!)
+        emit16(&mut code, 0x929a); // 0x100a: c.add  x5, x6             -> x5  = 17
+        emit32(&mut code, 0x0022_9393); // 0x100c: slli   x7, x5, 2          -> x7  = 68
+        emit32(&mut code, 0x4053_043b); // 0x1010: subw   x8, x6, x5         -> x8  = -10
+
+        // --- RV64M ---
+        emit32(&mut code, 0x0262_84b3); // 0x1014: mul    x9, x5, x6         -> x9  = 119
+        emit32(&mut code, 0x0264_c5b3); // 0x1018: div    x11, x9, x6        -> x11 = 17
+        emit32(&mut code, 0x0263_e633); // 0x101c: rem    x12, x7, x6        -> x12 = 5
+
+        // --- RV64I Loads/Stores + RV64A (AMO, LR, SC) ---
+        emit32(&mut code, 0x009a_3023); // 0x1020: sd       x9, 0(x20)       -> mem[0x2000] = 119
+        emit32(&mut code, 0x000a_3683); // 0x1024: ld       x13, 0(x20)      -> x13 = 119
+        emit32(&mut code, 0x006a_372f); // 0x1028: amoadd.d x14, x6, (x20)   -> x14 = 119, mem[0x2000] = 126
+        emit32(&mut code, 0x100a_37af); // 0x102c: lr.d     x15, (x20)       -> x15 = 126
+        emit32(&mut code, 0x185a_382f); // 0x1030: sc.d     x16, x5, (x20)   -> x16 = 0, mem[0x2000] = 17
+
+        // --- RV64F + RV64D + Zicsr ---
+        emit32(&mut code, 0xd222_80d3); // 0x1034: fcvt.d.l f1, x5, rne      -> f1 = 17.0
+        emit32(&mut code, 0xd223_0153); // 0x1038: fcvt.d.l f2, x6, rne      -> f2 = 7.0
+        emit32(&mut code, 0x0a20_f1c3); // 0x103c: fmadd.d  f3, f1, f2, f1, dyn -> f3 = 136.0
+        emit32(&mut code, 0x4011_8253); // 0x1040: fcvt.s.d f4, f3, rne      -> f4 = 136.0_f32
+        emit32(&mut code, 0x1a20_82d3); // 0x1044: fdiv.d   f5, f1, f2, rne  -> inexact (sets fflags.NX)
+        emit32(&mut code, 0x0010_2973); // 0x1048: csrrs    x18, fflags, x0  -> x18 = 1 (NX)
+        emit32(&mut code, 0x003a_3427); // 0x104c: fsd      f3, 8(x20)       -> mem[0x2008] = 136.0
+        emit32(&mut code, 0x008a_3307); // 0x1050: fld      f6, 8(x20)       -> f6 = 136.0
+        emit32(&mut code, 0xc223_09d3); // 0x1054: fcvt.l.d x19, f6, rne     -> x19 = 136
+        emit32(&mut code, 0xc002_0ad3); // 0x1058: fcvt.w.s x21, f4, rne     -> x21 = 136
+
+        // --- Compressed branch + 2-byte-aligned JAL target ---
+        emit16(&mut code, 0xe011); // 0x105c: c.bnez x8, +4             -> taken to 0x1060
+        emit16(&mut code, 0x4981); // 0x105e: c.li   x19, 0             (skipped)
+        emit32(&mut code, 0x0060_00ef); // 0x1060: jal    x1, +6             -> x1 = 0x1064, jump to 0x1066
+        emit16(&mut code, 0x4a81); // 0x1064: c.li   x21, 0             (skipped)
+
+        // --- Exit (SYS_exit = 93, status = 0) ---
+        emit32(&mut code, 0x05d0_0893); // 0x1066: addi   x17, x0, 93        -> a7 = 93 (2-byte aligned!)
+        emit16(&mut code, 0x4501); // 0x106a: c.li   x10, 0             -> a0 = 0
+        emit32(&mut code, 0x0000_0073); // 0x106c: ecall
+
+        let elf_bytes = build_rv64_elf(0x1000, 0x2000, &code, 64);
+
+        let mut cpu = Cpu::from_elf(&elf_bytes, 1 << 20).unwrap();
+        cpu.run().unwrap();
+
+        // Verify integer, M, A, F, D, Zicsr, and C results
+        assert_eq!(cpu.register_file.read(1), 0x1064); // jal link address
+        assert_eq!(cpu.register_file.read(5), 17); // c.li + c.add
+        assert_eq!(cpu.register_file.read(6), 7); // 2-byte-aligned addi
+        assert_eq!(cpu.register_file.read(7), 68); // slli
+        assert_eq!(cpu.register_file.read(8), (-10i64).cast_unsigned()); // subw sign-extension
+        assert_eq!(cpu.register_file.read(9), 119); // mul
+        assert_eq!(cpu.register_file.read(10), 0); // exit code (c.li)
+        assert_eq!(cpu.register_file.read(11), 17); // div
+        assert_eq!(cpu.register_file.read(12), 5); // rem
+        assert_eq!(cpu.register_file.read(13), 119); // sd + ld
+        assert_eq!(cpu.register_file.read(14), 119); // amoadd.d old value
+        assert_eq!(cpu.register_file.read(15), 126); // lr.d saw updated value
+        assert_eq!(cpu.register_file.read(16), 0); // sc.d succeeded
+        assert_eq!(cpu.register_file.read(18), 1); // csrrs fflags (NX set by fdiv.d)
+        assert_eq!(cpu.register_file.read(19), 136); // fmadd.d + fsd + fld + fcvt.l.d + c.bnez taken
+        assert_eq!(cpu.register_file.read(21), 136); // fcvt.s.d + fcvt.w.s + jal taken
+
+        assert_eq!(
+            cpu.data_memory
+                .read(0x2000, DataSize::DoubleWord, SignExtend::Zero)
+                .unwrap(),
+            17
+        );
+        assert_eq!(
+            cpu.data_memory
+                .read(0x2008, DataSize::DoubleWord, SignExtend::Zero)
+                .unwrap(),
+            136.0f64.to_bits()
+        );
     }
 }
