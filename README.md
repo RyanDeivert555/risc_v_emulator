@@ -8,7 +8,7 @@
 - [x] F
 - [x] D
 - [x] A
-- [ ] C
+- [x] C
 - [ ] Linux syscalls
 - [ ] Dynamic linking
 

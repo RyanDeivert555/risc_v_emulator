@@ -454,10 +454,16 @@ impl Cpu {
     }
 
     fn step(&mut self) -> Result<ExecutionResult, CpuStepError> {
-        let instruction = self.instruction_memory.fetch(self.pc)?;
-        let mut next_pc = self.pc.wrapping_add(4);
+        let (instruction, offset) = self.instruction_memory.fetch(self.pc)?;
+        let mut next_pc = self.pc.wrapping_add(offset);
 
         match instruction {
+            Instruction::Illegal(_) => {
+                return Err(CpuStepError::IllegalInstruction {
+                    instruction,
+                    pc: self.pc,
+                });
+            }
             Instruction::AluRType {
                 rd,
                 rs1,
