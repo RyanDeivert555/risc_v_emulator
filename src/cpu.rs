@@ -14,6 +14,7 @@ struct ReservationSet {
     size: DataSize,
 }
 
+#[derive(Debug)]
 pub struct Cpu {
     instruction_memory: InstructionMemory,
     register_file: RegisterFile,
@@ -102,6 +103,7 @@ impl From<InstructionLoadError> for InvalidElfError {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum CpuCreationError {
+    InteriorNullArg,
     RamMisalign,
     InvalidElf(InvalidElfError),
     InvalidFlatBinary(InstructionLoadError),
@@ -123,6 +125,7 @@ impl From<InvalidCodeSegmentError> for CpuCreationError {
 impl std::fmt::Display for CpuCreationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InteriorNullArg => write!(f, "command line args have an interior null"),
             Self::RamMisalign => write!(f, "ram size is not a multiple of 16"),
             Self::InvalidElf(reason) => write!(f, "invalid ELF file: {:?}", reason),
             Self::InvalidFlatBinary(reason) => write!(f, "invalid flat binary: {:?}", reason),
@@ -136,6 +139,13 @@ impl std::fmt::Display for CpuCreationError {
 }
 
 impl std::error::Error for CpuCreationError {}
+
+struct LoadedElf {
+    im: InstructionMemory,
+    dm: DataMemory,
+    entry_pc: u64,
+    max_vaddr: u64,
+}
 
 fn alu(lhs: u64, rhs: u64, op: AluOp, width: WordSize) -> u64 {
     use AluOp as Op;
@@ -227,29 +237,20 @@ fn alu(lhs: u64, rhs: u64, op: AluOp, width: WordSize) -> u64 {
 }
 
 impl Cpu {
-    fn build(
-        code: InstructionMemory,
-        pc: u64,
-        data_memory: DataMemory,
-        ram_size: u64,
-    ) -> Result<Self, CpuCreationError> {
-        if !ram_size.is_multiple_of(16) {
-            return Err(CpuCreationError::RamMisalign);
-        }
-
+    fn build(code: InstructionMemory, pc: u64, data_memory: DataMemory, initial_sp: u64) -> Self {
         let mut register_file = RegisterFile::new();
-        register_file.write(RegisterFile::STACK_PTR, ram_size);
+        register_file.write(RegisterFile::STACK_PTR, initial_sp);
 
         let fpu = Fpu::new();
 
-        Ok(Self {
+        Self {
             instruction_memory: code,
             register_file,
             fpu,
             data_memory,
             reservation_set: None,
             pc,
-        })
+        }
     }
 
     #[allow(unused)]
@@ -284,14 +285,14 @@ impl Cpu {
             .map_err(CpuCreationError::InvalidFlatBinary)?;
         let data_memory = DataMemory::new(ram_size);
 
-        Self::build(instruction_memory, pc, data_memory, ram_size)
+        Ok(Self::build(instruction_memory, pc, data_memory, ram_size))
     }
 
     pub fn from_flat_binary(bytes: &[u8], ram_size: u64) -> Result<Self, CpuCreationError> {
         Self::from_bytes(bytes, 0, 0, ram_size)
     }
 
-    pub fn from_elf(elf: &[u8], ram_size: u64) -> Result<Self, CpuCreationError> {
+    fn load_elf(elf: &[u8], ram_size: u64) -> Result<LoadedElf, CpuCreationError> {
         if !ram_size.is_multiple_of(16) {
             return Err(CpuCreationError::RamMisalign);
         }
@@ -394,6 +395,7 @@ impl Cpu {
         let data_memory = DataMemory::new(ram_size);
         let mut code_segments = Vec::new();
         let mut valid_pc = false;
+        let mut max_vaddr = 0u64;
 
         for i in 0..ph_count {
             let header_start = i
@@ -455,6 +457,8 @@ impl Cpu {
                     });
                 }
 
+                max_vaddr = max_vaddr.max(end_addr);
+
                 if !segment_data.is_empty() {
                     data_memory.write_bytes(vaddr, segment_data).map_err(|_| {
                         CpuCreationError::OutOfRam {
@@ -495,7 +499,135 @@ impl Cpu {
                 },
             })?;
 
-        Self::build(instruction_memory, pc, data_memory, ram_size)
+        Ok(LoadedElf {
+            im: instruction_memory,
+            dm: data_memory,
+            entry_pc: pc,
+            max_vaddr,
+        })
+    }
+
+    fn linux_stack(
+        data_memory: &DataMemory,
+        ram_size: u64,
+        max_vaddr: u64,
+        args: &[&str],
+    ) -> Result<u64, CpuCreationError> {
+        debug_assert!(ram_size.is_multiple_of(16));
+
+        fn align_up_16(n: u64) -> u64 {
+            n.checked_next_multiple_of(16).unwrap_or(!15)
+        }
+
+        let auxv = [(0u64, 0u64)];
+
+        let mut total_string_bytes = 0u64;
+        for &arg in args {
+            let raw = arg.as_bytes();
+            if raw.contains(&0) {
+                return Err(CpuCreationError::InteriorNullArg);
+            }
+
+            let len = (raw.len() as u64).saturating_add(1);
+            total_string_bytes = total_string_bytes.saturating_add(len);
+        }
+
+        let table_size = (8 + 8 * (args.len() + 1) + 8 + 16 * auxv.len()) as u64;
+        let aligned_string_bytes = total_string_bytes.checked_next_multiple_of(8).unwrap_or(!7);
+        let stack_footprint = align_up_16(aligned_string_bytes.saturating_add(table_size));
+        let min_sp = align_up_16(max_vaddr);
+        let required = align_up_16(min_sp.saturating_add(stack_footprint));
+
+        if ram_size < required {
+            return Err(CpuCreationError::OutOfRam {
+                current: ram_size,
+                required,
+            });
+        }
+
+        let mut cursor = ram_size;
+        let mut arg_ptrs = Vec::with_capacity(args.len() + 1);
+
+        for &arg in args {
+            let raw = arg.as_bytes();
+            cursor -= (raw.len() as u64) + 1;
+
+            // TODO: is this check needed?
+            if !raw.is_empty() {
+                data_memory
+                    .write_bytes(cursor, raw)
+                    .expect("stack bounds and alignment verified");
+            }
+
+            data_memory
+                .write(cursor + raw.len() as u64, 0, DataSize::Byte)
+                .expect("stack bounds and alignment verified");
+
+            arg_ptrs.push(cursor);
+        }
+        arg_ptrs.push(0);
+
+        let aligned_cursor = cursor & !7;
+        let final_sp = (aligned_cursor - table_size) & !15;
+        debug_assert!(final_sp >= min_sp);
+        debug_assert_eq!(ram_size - final_sp, stack_footprint);
+
+        let mut write_ptr = final_sp;
+
+        let argc = args.len() as u64;
+        data_memory
+            .write(write_ptr, argc, DataSize::DoubleWord)
+            .expect("stack bounds and alignment verified");
+        write_ptr += 8;
+
+        for arg_ptr in arg_ptrs {
+            data_memory
+                .write(write_ptr, arg_ptr, DataSize::DoubleWord)
+                .expect("stack bounds and alignment verified");
+            write_ptr += 8;
+        }
+
+        data_memory
+            .write(write_ptr, 0, DataSize::DoubleWord)
+            .expect("stack bounds and alignment verified");
+        write_ptr += 8;
+
+        for (key, value) in auxv {
+            data_memory
+                .write(write_ptr, key, DataSize::DoubleWord)
+                .expect("stack bounds and alignment verified");
+            write_ptr += 8;
+
+            data_memory
+                .write(write_ptr, value, DataSize::DoubleWord)
+                .expect("stack bounds and alignment verified");
+            write_ptr += 8;
+        }
+
+        debug_assert_eq!(write_ptr, final_sp + table_size);
+
+        Ok(final_sp)
+    }
+
+    pub fn from_elf(elf: &[u8], ram_size: u64) -> Result<Self, CpuCreationError> {
+        Self::from_elf_with_args(elf, ram_size, &["program"])
+    }
+
+    pub fn from_elf_with_args(
+        elf: &[u8],
+        ram_size: u64,
+        args: &[&str],
+    ) -> Result<Self, CpuCreationError> {
+        let LoadedElf {
+            im,
+            dm,
+            entry_pc,
+            max_vaddr,
+        } = Self::load_elf(elf, ram_size)?;
+
+        let initial_sp = Self::linux_stack(&dm, ram_size, max_vaddr, args)?;
+
+        Ok(Self::build(im, entry_pc, dm, initial_sp))
     }
 
     fn read_csr(&self, csr: u16) -> Option<u64> {
@@ -1555,6 +1687,7 @@ mod rv64gc_elf_test {
         write_phdr(&mut elf[120..176], 6, 0x2000, data_vaddr, data_size as u64); // PF_R | PF_W
 
         elf[0x1000..0x1000 + text.len()].copy_from_slice(text);
+
         elf
     }
 
@@ -1642,5 +1775,221 @@ mod rv64gc_elf_test {
                 .unwrap(),
             136.0f64.to_bits()
         );
+    }
+
+    fn read_u64(dm: &DataMemory, addr: u64) -> u64 {
+        dm.read(addr, DataSize::DoubleWord, SignExtend::Zero)
+            .expect("valid doubleword read")
+    }
+
+    fn read_cstr(dm: &DataMemory, mut addr: u64) -> String {
+        let mut bytes = Vec::new();
+        loop {
+            let byte = dm
+                .read(addr, DataSize::Byte, SignExtend::Zero)
+                .expect("valid byte read") as u8;
+            if byte == 0 {
+                break;
+            }
+            bytes.push(byte);
+            addr += 1;
+        }
+        String::from_utf8(bytes).expect("valid UTF-8 argument string")
+    }
+
+    /// Builds a minimal valid RV64 ELF64 executable with a single PT_LOAD (PF_R | PF_X) segment.
+    fn build_test_elf64(vaddr: u64, entry: u64, code: &[u8], mem_size: u64) -> Vec<u8> {
+        let ehsize = 64u16;
+        let phentsize = 56u16;
+        let phoff = u64::from(ehsize);
+        let p_offset = phoff + u64::from(phentsize);
+
+        let mut elf = vec![0u8; p_offset as usize + code.len()];
+
+        // ELF64 header
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[7] = 0; // ELFOSABI_SYSV
+        elf[8] = 0; // EI_ABIVERSION
+        elf[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[0x12..0x14].copy_from_slice(&0xf3u16.to_le_bytes()); // EM_RISCV
+        elf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        elf[0x18..0x20].copy_from_slice(&entry.to_le_bytes());
+        elf[0x20..0x28].copy_from_slice(&phoff.to_le_bytes());
+        elf[0x30..0x34].copy_from_slice(&0u32.to_le_bytes()); // e_flags
+        elf[0x34..0x36].copy_from_slice(&ehsize.to_le_bytes());
+        elf[0x36..0x38].copy_from_slice(&phentsize.to_le_bytes());
+        elf[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+        // Program header (PT_LOAD, PF_R | PF_X)
+        let ph = &mut elf[64..120];
+        ph[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        ph[0x04..0x08].copy_from_slice(&0x5u32.to_le_bytes()); // PF_R | PF_X
+        ph[0x08..0x10].copy_from_slice(&p_offset.to_le_bytes());
+        ph[0x10..0x18].copy_from_slice(&vaddr.to_le_bytes());
+        ph[0x18..0x20].copy_from_slice(&vaddr.to_le_bytes());
+        ph[0x20..0x28].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        ph[0x28..0x30].copy_from_slice(&mem_size.to_le_bytes());
+        ph[0x30..0x38].copy_from_slice(&0x1000u64.to_le_bytes());
+
+        elf[p_offset as usize..].copy_from_slice(code);
+        elf
+    }
+
+    #[test]
+    fn linux_stack_lays_out_argc_argv_terminators_and_strings() {
+        let ram_size = 0x1000;
+        let max_vaddr = 0x100;
+        let args = ["./emu", "hello", "world"];
+        let dm = DataMemory::new(ram_size);
+
+        let sp = Cpu::linux_stack(&dm, ram_size, max_vaddr, &args).expect("stack fits");
+
+        assert_eq!(sp % 16, 0);
+        assert!(sp >= max_vaddr);
+
+        // argc
+        assert_eq!(read_u64(&dm, sp), 3);
+
+        // argv pointers and NUL-terminated string payloads
+        for (i, expected_arg) in args.iter().enumerate() {
+            let ptr = read_u64(&dm, sp + 8 * (i as u64 + 1));
+            assert!(ptr > sp && ptr < ram_size);
+            assert_eq!(read_cstr(&dm, ptr), *expected_arg);
+        }
+
+        // argv NULL terminator, empty envp NULL terminator, and AT_NULL (0, 0)
+        assert_eq!(read_u64(&dm, sp + 0x20), 0);
+        assert_eq!(read_u64(&dm, sp + 0x28), 0);
+        assert_eq!(read_u64(&dm, sp + 0x30), 0);
+        assert_eq!(read_u64(&dm, sp + 0x38), 0);
+    }
+
+    #[test]
+    fn linux_stack_handles_empty_args() {
+        let ram_size = 0x1000;
+        let dm = DataMemory::new(ram_size);
+
+        let sp = Cpu::linux_stack(&dm, ram_size, 0, &[]).expect("empty args fit");
+
+        assert_eq!(sp % 16, 0);
+        assert_eq!(read_u64(&dm, sp + 0x00), 0); // argc = 0
+        assert_eq!(read_u64(&dm, sp + 0x08), 0); // argv[0] = NULL
+        assert_eq!(read_u64(&dm, sp + 0x10), 0); // envp[0] = NULL
+        assert_eq!(read_u64(&dm, sp + 0x18), 0); // AT_NULL key
+        assert_eq!(read_u64(&dm, sp + 0x20), 0); // AT_NULL value
+    }
+
+    #[test]
+    fn linux_stack_maintains_16_byte_alignment_for_varied_arg_lengths() {
+        let cases: &[&[&str]] = &[
+            &[],
+            &[""],
+            &["a"],
+            &["ab"],
+            &["abc"],
+            &["a", "bc"],
+            &["a", "bc", "def"],
+            &["", "x", "yz", "wxyz"],
+        ];
+
+        for args in cases {
+            let ram_size = 0x1000;
+            let dm = DataMemory::new(ram_size);
+            let sp = Cpu::linux_stack(&dm, ram_size, 0, args).expect("valid args");
+
+            assert_eq!(sp % 16, 0, "sp not 16-byte aligned for {:?}", args);
+            assert_eq!(read_u64(&dm, sp), args.len() as u64);
+
+            for (i, expected) in args.iter().enumerate() {
+                let ptr = read_u64(&dm, sp + 8 * (i as u64 + 1));
+                assert_eq!(read_cstr(&dm, ptr), *expected);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_interior_nul_bytes() {
+        let dm = DataMemory::new(0x1000);
+        assert_eq!(
+            Cpu::linux_stack(&dm, 0x1000, 0, &["ok", "bad\0arg"]),
+            Err(CpuCreationError::InteriorNullArg)
+        );
+
+        let elf = build_test_elf64(0x100, 0x100, &[0x01, 0x00], 2);
+        assert!(matches!(
+            Cpu::from_elf_with_args(&elf, 0x1000, &["bad\0arg"]),
+            Err(CpuCreationError::InteriorNullArg)
+        ));
+    }
+
+    #[test]
+    fn linux_stack_exact_oom_reports_exact_required_ram() {
+        // "hello_world\0" = 12B -> aligned 16B + 48B table = 0x40 footprint; min_sp = 0x100
+        let args = ["hello_world"];
+
+        for ram_size in [0x100, 0x110, 0x130] {
+            let dm = DataMemory::new(ram_size);
+            assert_eq!(
+                Cpu::linux_stack(&dm, ram_size, 0x0F8, &args),
+                Err(CpuCreationError::OutOfRam {
+                    current: ram_size,
+                    required: 0x140,
+                })
+            );
+        }
+
+        // Retrying with the exact reported `required` succeeds on the first try
+        let dm_exact = DataMemory::new(0x140);
+        let sp =
+            Cpu::linux_stack(&dm_exact, 0x140, 0x0F8, &args).expect("exact required ram succeeds");
+        assert_eq!(sp, 0x100);
+        let ptr = read_u64(&dm_exact, sp + 8);
+        assert_eq!(read_cstr(&dm_exact, ptr), "hello_world");
+    }
+
+    #[test]
+    fn from_elf_with_args_sets_up_stack_and_protects_bss() {
+        // Code: 2-byte c.nop at 0x1000, mem_size = 0x100 -> .bss covers 0x1002..0x1100
+        let elf = build_test_elf64(0x1000, 0x1000, &[0x01, 0x00], 0x100);
+        let args = ["guest", "--count", "42"];
+
+        // 0x1110 leaves only 16 bytes above max_vaddr (0x1100), forcing OutOfRam
+        let required = match Cpu::from_elf_with_args(&elf, 0x1110, &args) {
+            Err(CpuCreationError::OutOfRam { current, required }) => {
+                assert_eq!(current, 0x1110);
+                assert!(required > current);
+                required
+            }
+            other => panic!("expected OutOfRam, got {:?}", other),
+        };
+
+        // Retrying with the reported `required` size succeeds without touching .bss
+        let cpu =
+            Cpu::from_elf_with_args(&elf, required, &args).expect("exact required ram succeeds");
+
+        let sp = cpu.register_file.read(RegisterFile::STACK_PTR);
+        assert_eq!(cpu.pc, 0x1000);
+        assert_eq!(sp % 16, 0);
+        assert!(sp >= 0x1100);
+
+        // Verify .bss remained untouched (all zeroes)
+        for addr in 0x1002..0x1100 {
+            assert_eq!(
+                cpu.data_memory.read(addr, DataSize::Byte, SignExtend::Zero),
+                Ok(0)
+            );
+        }
+
+        // Verify argc and argv round-trip
+        assert_eq!(read_u64(&cpu.data_memory, sp), 3);
+        for (i, expected) in args.iter().enumerate() {
+            let ptr = read_u64(&cpu.data_memory, sp + 8 * (i as u64 + 1));
+            assert_eq!(read_cstr(&cpu.data_memory, ptr), *expected);
+        }
+        assert_eq!(read_u64(&cpu.data_memory, sp + 32), 0); // argv terminator
+        assert_eq!(read_u64(&cpu.data_memory, sp + 40), 0); // envp terminator
     }
 }

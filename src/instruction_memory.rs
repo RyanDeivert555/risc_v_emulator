@@ -1524,6 +1524,7 @@ impl From<InvalidCodeSegmentError> for InstructionLoadError {
     }
 }
 
+#[derive(Debug)]
 pub struct InstructionMemory {
     segments: Box<[CodeSegment]>,
 }
