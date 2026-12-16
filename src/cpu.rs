@@ -2,8 +2,8 @@ use crate::{
     data_memory::{AddrError, DataMemory, DataSize, SignExtend},
     fpu::{FloatSize, Fpu},
     instruction_memory::{
-        AluOp, AmoOp, Condition, CsrOp, CsrSource, FetchError, Instruction, InstructionLoadError,
-        InstructionMemory, WordSize,
+        AluOp, AmoOp, CodeSegment, Condition, CsrOp, CsrSource, FetchError, Instruction,
+        InstructionLoadError, InstructionMemory, InvalidCodeSegmentError, WordSize,
     },
     register_file::RegisterFile,
 };
@@ -78,19 +78,54 @@ pub enum ExecutionResult {
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum InvalidElfError {
+    Truncated,
+    InvalidMagic,
+    UnsupportedClass(u8),
+    UnsupportedEndianness(u8),
+    UnsupportedVersion,
+    UnsupportedType(u16),
+    UnsupportedArchitecture(u16),
+    UnsupportedFlags(u32),
+    InvalidProgramHeaderTable,
+    InvalidSegment,
+    NoExecutableSegment,
+    InvalidEntryPoint { pc: u64 },
+    CodeSegment(InstructionLoadError),
+}
+
+impl From<InstructionLoadError> for InvalidElfError {
+    fn from(err: InstructionLoadError) -> Self {
+        Self::CodeSegment(err)
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum CpuCreationError {
     RamMisalign,
-    InstructionLoad,
-    InvalidElf,
+    InvalidElf(InvalidElfError),
+    InvalidFlatBinary(InstructionLoadError),
     OutOfRam { current: u64, required: u64 },
+}
+
+impl From<InvalidElfError> for CpuCreationError {
+    fn from(value: InvalidElfError) -> Self {
+        Self::InvalidElf(value)
+    }
+}
+
+impl From<InvalidCodeSegmentError> for CpuCreationError {
+    fn from(_: InvalidCodeSegmentError) -> Self {
+        Self::InvalidElf(InvalidElfError::InvalidSegment)
+    }
 }
 
 impl std::fmt::Display for CpuCreationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::RamMisalign => write!(f, "ram size is not a multiple of 16"),
-            Self::InstructionLoad => write!(f, "invalid instruction in binary"),
-            Self::InvalidElf => write!(f, "invalid ELF file"),
+            Self::InvalidElf(reason) => write!(f, "invalid ELF file: {:?}", reason),
+            Self::InvalidFlatBinary(reason) => write!(f, "invalid flat binary: {:?}", reason),
             Self::OutOfRam { current, required } => write!(
                 f,
                 "not enough ram, need {} bytes, have {}",
@@ -101,12 +136,6 @@ impl std::fmt::Display for CpuCreationError {
 }
 
 impl std::error::Error for CpuCreationError {}
-
-impl From<InstructionLoadError> for CpuCreationError {
-    fn from(_: InstructionLoadError) -> Self {
-        Self::InstructionLoad
-    }
-}
 
 fn alu(lhs: u64, rhs: u64, op: AluOp, width: WordSize) -> u64 {
     use AluOp as Op;
@@ -247,20 +276,26 @@ impl Cpu {
         virtual_address: u64,
         ram_size: u64,
     ) -> Result<Self, CpuCreationError> {
-        let instruction_memory = InstructionMemory::from_bytes(bytes, virtual_address)?;
+        if !ram_size.is_multiple_of(16) {
+            return Err(CpuCreationError::RamMisalign);
+        }
+
+        let instruction_memory = InstructionMemory::from_bytes(bytes, virtual_address)
+            .map_err(CpuCreationError::InvalidFlatBinary)?;
         let data_memory = DataMemory::new(ram_size);
 
         Self::build(instruction_memory, pc, data_memory, ram_size)
     }
 
     pub fn from_flat_binary(bytes: &[u8], ram_size: u64) -> Result<Self, CpuCreationError> {
-        let instruction_memory = InstructionMemory::from_bytes(bytes, 0)?;
-        let data_memory = DataMemory::new(ram_size);
-
-        Self::build(instruction_memory, 0, data_memory, ram_size)
+        Self::from_bytes(bytes, 0, 0, ram_size)
     }
 
     pub fn from_elf(elf: &[u8], ram_size: u64) -> Result<Self, CpuCreationError> {
+        if !ram_size.is_multiple_of(16) {
+            return Err(CpuCreationError::RamMisalign);
+        }
+
         const PT_LOAD: u32 = 1;
         const PF_X: u32 = 0x1;
 
@@ -269,26 +304,23 @@ impl Cpu {
         const EF_RISCV_RVE: u32 = 0x0008;
         const EF_RISCV_KNOWN_MASK: u32 = 0x001f;
 
-        fn read_u16(bytes: &[u8], off: usize) -> Result<u16, CpuCreationError> {
-            let s = bytes
-                .get(off..off + 2)
-                .ok_or(CpuCreationError::InvalidElf)?;
+        fn read_u16(bytes: &[u8], off: usize) -> Result<u16, InvalidElfError> {
+            let end = off.checked_add(2).ok_or(InvalidElfError::Truncated)?;
+            let s = bytes.get(off..end).ok_or(InvalidElfError::Truncated)?;
 
             Ok(u16::from_le_bytes([s[0], s[1]]))
         }
 
-        fn read_u32(bytes: &[u8], off: usize) -> Result<u32, CpuCreationError> {
-            let s = bytes
-                .get(off..off + 4)
-                .ok_or(CpuCreationError::InvalidElf)?;
+        fn read_u32(bytes: &[u8], off: usize) -> Result<u32, InvalidElfError> {
+            let end = off.checked_add(4).ok_or(InvalidElfError::Truncated)?;
+            let s = bytes.get(off..end).ok_or(InvalidElfError::Truncated)?;
 
             Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         }
 
-        fn read_u64(bytes: &[u8], off: usize) -> Result<u64, CpuCreationError> {
-            let s = bytes
-                .get(off..off + 8)
-                .ok_or(CpuCreationError::InvalidElf)?;
+        fn read_u64(bytes: &[u8], off: usize) -> Result<u64, InvalidElfError> {
+            let end = off.checked_add(8).ok_or(InvalidElfError::Truncated)?;
+            let s = bytes.get(off..end).ok_or(InvalidElfError::Truncated)?;
 
             Ok(u64::from_le_bytes([
                 s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
@@ -297,17 +329,44 @@ impl Cpu {
 
         // ELF64 header is 64 bytes
         if elf.len() < 64 {
-            return Err(CpuCreationError::InvalidElf);
+            return Err(InvalidElfError::Truncated.into());
         }
 
-        // e_ident: magic, ELFCLASS64, ELFDATA2LSB, EV_CURRENT
-        if &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 || elf[6] != 1 {
-            return Err(CpuCreationError::InvalidElf);
+        let magic = &elf[0..4];
+        if magic != b"\x7fELF" {
+            return Err(InvalidElfError::InvalidMagic.into());
         }
 
-        // ET_EXEC (2), EM_RISCV (243), EV_CURRENT (1)
-        if read_u16(elf, 0x10)? != 2 || read_u16(elf, 0x12)? != 0xf3 || read_u32(elf, 0x14)? != 1 {
-            return Err(CpuCreationError::InvalidElf);
+        let byte_class = elf[4];
+        if byte_class != 2 {
+            return Err(InvalidElfError::UnsupportedClass(byte_class).into());
+        }
+
+        let endianness = elf[5];
+        if endianness != 1 {
+            return Err(InvalidElfError::UnsupportedEndianness(endianness).into());
+        }
+
+        let version = elf[6];
+        if version != 1 {
+            return Err(InvalidElfError::UnsupportedVersion.into());
+        }
+
+        // TODO: check abi?
+
+        let et_exec = read_u16(elf, 0x10)?;
+        if et_exec != 2 {
+            return Err(InvalidElfError::UnsupportedType(et_exec).into());
+        }
+
+        let e_machine = read_u16(elf, 0x12)?;
+        if e_machine != 0xf3 {
+            return Err(InvalidElfError::UnsupportedArchitecture(e_machine).into());
+        }
+
+        let e_version = read_u32(elf, 0x14)?;
+        if e_version != 1 {
+            return Err(InvalidElfError::UnsupportedVersion.into());
         }
 
         let e_flags = read_u32(elf, 0x30)?;
@@ -315,85 +374,80 @@ impl Cpu {
             || (e_flags & EF_RISCV_RVE) != 0
             || (e_flags & EF_RISCV_FLOAT_ABI_MASK) == EF_RISCV_FLOAT_ABI_QUAD
         {
-            return Err(CpuCreationError::InvalidElf);
+            return Err(InvalidElfError::UnsupportedFlags(e_flags).into());
         }
 
         let pc = read_u64(elf, 0x18)?;
         if !pc.is_multiple_of(2) {
-            return Err(CpuCreationError::InvalidElf);
+            return Err(InvalidElfError::InvalidEntryPoint { pc }.into());
         }
 
         let ph_offset =
-            usize::try_from(read_u64(elf, 0x20)?).map_err(|_| CpuCreationError::InvalidElf)?;
+            usize::try_from(read_u64(elf, 0x20)?).map_err(|_| InvalidElfError::Truncated)?;
         let ph_size = usize::from(read_u16(elf, 0x36)?);
         let ph_count = usize::from(read_u16(elf, 0x38)?);
 
         if ph_count == 0 || ph_size < 56 {
-            return Err(CpuCreationError::InvalidElf);
+            return Err(InvalidElfError::InvalidProgramHeaderTable.into());
         }
 
         let data_memory = DataMemory::new(ram_size);
-        let mut code_segment: Option<(&[u8], u64)> = None;
+        let mut code_segments = Vec::new();
         let mut valid_pc = false;
 
         for i in 0..ph_count {
             let header_start = i
                 .checked_mul(ph_size)
                 .and_then(|off| ph_offset.checked_add(off))
-                .ok_or(CpuCreationError::InvalidElf)?;
+                .ok_or(InvalidElfError::InvalidProgramHeaderTable)?;
             let header_end = header_start
                 .checked_add(ph_size)
-                .ok_or(CpuCreationError::InvalidElf)?;
+                .ok_or(InvalidElfError::InvalidProgramHeaderTable)?;
             let ph = elf
                 .get(header_start..header_end)
-                .ok_or(CpuCreationError::InvalidElf)?;
+                .ok_or(InvalidElfError::Truncated)?;
 
+            // skip non-loadable segments
             if read_u32(ph, 0x00)? != PT_LOAD {
                 continue;
             }
 
             let flags = read_u32(ph, 0x04)?;
             let file_offset =
-                usize::try_from(read_u64(ph, 0x08)?).map_err(|_| CpuCreationError::InvalidElf)?;
+                usize::try_from(read_u64(ph, 0x08)?).map_err(|_| InvalidElfError::Truncated)?;
             let vaddr = read_u64(ph, 0x10)?;
             let file_size_u64 = read_u64(ph, 0x20)?;
             let mem_size = read_u64(ph, 0x28)?;
 
             if file_size_u64 > mem_size {
-                return Err(CpuCreationError::InvalidElf);
+                return Err(InvalidElfError::InvalidSegment.into());
             }
 
             let file_size =
-                usize::try_from(file_size_u64).map_err(|_| CpuCreationError::InvalidElf)?;
+                usize::try_from(file_size_u64).map_err(|_| InvalidElfError::Truncated)?;
             let file_end = file_offset
                 .checked_add(file_size)
-                .ok_or(CpuCreationError::InvalidElf)?;
+                .ok_or(InvalidElfError::Truncated)?;
             let segment_data = elf
                 .get(file_offset..file_end)
-                .ok_or(CpuCreationError::InvalidElf)?;
+                .ok_or(InvalidElfError::Truncated)?;
 
             if flags & PF_X != 0 {
-                // Reject multiple executable segments until InstructionMemory supports Vec<Segment>
-                if code_segment.is_some() || !vaddr.is_multiple_of(2) {
-                    return Err(CpuCreationError::InvalidElf);
-                }
-
                 let aligned_len = segment_data.len() & !1;
-                let code_end = vaddr
-                    .checked_add(aligned_len as u64)
-                    .ok_or(CpuCreationError::InvalidElf)?;
+                if aligned_len > 0 {
+                    let segment = CodeSegment::from_bytes(&segment_data[..aligned_len], vaddr)?;
+                    if vaddr <= pc && pc < segment.end_address() {
+                        valid_pc = true;
+                    }
 
-                if vaddr <= pc && pc < code_end {
-                    valid_pc = true;
+                    code_segments.push(segment);
                 }
-
-                code_segment = Some((&segment_data[..aligned_len], vaddr));
             }
 
             if mem_size > 0 {
                 let end_addr = vaddr
                     .checked_add(mem_size)
-                    .ok_or(CpuCreationError::InvalidElf)?;
+                    .ok_or(InvalidElfError::InvalidSegment)?;
                 if end_addr > ram_size {
                     return Err(CpuCreationError::OutOfRam {
                         current: ram_size,
@@ -414,22 +468,32 @@ impl Cpu {
                 if bss_size > 0 {
                     let bss_addr = vaddr
                         .checked_add(file_size_u64)
-                        .ok_or(CpuCreationError::InvalidElf)?;
+                        .ok_or(InvalidElfError::InvalidSegment)?;
                     let bss_len =
-                        usize::try_from(bss_size).map_err(|_| CpuCreationError::InvalidElf)?;
+                        usize::try_from(bss_size).map_err(|_| InvalidElfError::InvalidSegment)?;
                     data_memory
                         .zero_bytes(bss_addr, bss_len as _)
-                        .map_err(|_| CpuCreationError::InvalidElf)?;
+                        .map_err(|_| InvalidElfError::InvalidSegment)?;
                 }
             }
         }
 
-        let (code, code_vaddr) = code_segment.ok_or(CpuCreationError::InvalidElf)?;
-        if code.is_empty() || !valid_pc {
-            return Err(CpuCreationError::InvalidElf);
+        if code_segments.is_empty() {
+            return Err(InvalidElfError::NoExecutableSegment.into());
         }
 
-        let instruction_memory = InstructionMemory::from_bytes(code, code_vaddr)?;
+        if !valid_pc {
+            return Err(InvalidElfError::InvalidEntryPoint { pc }.into());
+        }
+
+        let instruction_memory =
+            InstructionMemory::from_segments(code_segments).map_err(|err| match err {
+                InstructionLoadError::OverlappingSegments => InvalidElfError::InvalidSegment,
+                InstructionLoadError::CodeSegment(sub_err) => match sub_err {
+                    InvalidCodeSegmentError::Empty => unreachable!(),
+                    _ => InvalidElfError::CodeSegment(err),
+                },
+            })?;
 
         Self::build(instruction_memory, pc, data_memory, ram_size)
     }
@@ -1113,7 +1177,8 @@ mod test {
         ));
 
         let ram_size = 1 << 12;
-        let cpu = Cpu::from_flat_binary(&[], ram_size).unwrap();
+        // Pad instructions for a valid code segment
+        let cpu = Cpu::from_flat_binary(&[0x0000, 0x0000], ram_size).unwrap();
         assert_eq!(cpu.register_file.read(RegisterFile::STACK_PTR), ram_size);
         assert_eq!(cpu.pc, 0);
     }
@@ -1230,7 +1295,7 @@ mod test {
         // Reject invalid ELF header
         assert!(matches!(
             Cpu::from_elf(b"not an elf", 1 << 12),
-            Err(CpuCreationError::InvalidElf)
+            Err(CpuCreationError::InvalidElf(InvalidElfError::Truncated))
         ));
 
         // Minimal valid 64-bit RISC-V ELF executable loaded at 0x1000

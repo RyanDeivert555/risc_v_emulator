@@ -1464,16 +1464,32 @@ pub enum FetchError {
     OutOfRange { pc: u64 },
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct InstructionLoadError;
-
-pub struct InstructionMemory {
+#[derive(Debug)]
+pub struct CodeSegment {
     instructions: Box<[u16]>,
     base_address: u64,
 }
 
-impl InstructionMemory {
-    pub fn from_bytes(bytes: &[u8], base_address: u64) -> Result<Self, InstructionLoadError> {
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum InvalidCodeSegmentError {
+    Empty,
+    LeftoverBytes,
+    AddressOverflow,
+    Misaligned { base_address: u64 },
+}
+
+impl CodeSegment {
+    pub fn from_bytes(bytes: &[u8], base_address: u64) -> Result<Self, InvalidCodeSegmentError> {
+        if base_address.checked_add(bytes.len() as _).is_none() {
+            return Err(InvalidCodeSegmentError::AddressOverflow);
+        }
+        if !base_address.is_multiple_of(2) {
+            return Err(InvalidCodeSegmentError::Misaligned { base_address });
+        }
+        if bytes.is_empty() {
+            return Err(InvalidCodeSegmentError::Empty);
+        }
+
         let (instructions, leftover) = bytes.as_chunks::<2>();
 
         if leftover.is_empty() {
@@ -1487,7 +1503,58 @@ impl InstructionMemory {
                 base_address,
             })
         } else {
-            Err(InstructionLoadError)
+            Err(InvalidCodeSegmentError::LeftoverBytes)
+        }
+    }
+
+    pub fn end_address(&self) -> u64 {
+        self.base_address + (self.instructions.len() as u64) * 2
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum InstructionLoadError {
+    OverlappingSegments,
+    CodeSegment(InvalidCodeSegmentError),
+}
+
+impl From<InvalidCodeSegmentError> for InstructionLoadError {
+    fn from(err: InvalidCodeSegmentError) -> Self {
+        Self::CodeSegment(err)
+    }
+}
+
+pub struct InstructionMemory {
+    segments: Box<[CodeSegment]>,
+}
+
+impl InstructionMemory {
+    pub fn from_bytes(bytes: &[u8], base_address: u64) -> Result<Self, InstructionLoadError> {
+        let segment = CodeSegment::from_bytes(bytes, base_address)?;
+
+        Ok(Self {
+            segments: Box::new([segment]),
+        })
+    }
+
+    pub fn from_segments(mut segments: Vec<CodeSegment>) -> Result<Self, InstructionLoadError> {
+        if segments.is_empty() {
+            return Err(InstructionLoadError::CodeSegment(
+                InvalidCodeSegmentError::Empty,
+            ));
+        }
+
+        segments.sort_unstable_by_key(|seg| seg.base_address);
+
+        if segments
+            .windows(2)
+            .any(|w| w[0].end_address() > w[1].base_address)
+        {
+            Err(InstructionLoadError::OverlappingSegments)
+        } else {
+            Ok(Self {
+                segments: segments.into_boxed_slice(),
+            })
         }
     }
 
@@ -1496,23 +1563,30 @@ impl InstructionMemory {
             return Err(FetchError::Misaligned { pc });
         }
 
+        let segment_idx = self
+            .segments
+            .partition_point(|s| s.base_address <= pc)
+            .checked_sub(1)
+            .ok_or(FetchError::OutOfRange { pc })?;
+        let segment = &self.segments[segment_idx];
+
         let offset = pc
-            .checked_sub(self.base_address)
+            .checked_sub(segment.base_address)
             .ok_or(FetchError::OutOfRange { pc })?;
         let idx = usize::try_from(offset / 2).map_err(|_| FetchError::OutOfRange { pc })?;
 
-        let low = *self
+        let low = *segment
             .instructions
             .get(idx)
             .ok_or(FetchError::OutOfRange { pc })?;
 
         if low & 0b11 != 0b11 {
-            return Ok((Instruction::from_u16(low as _), 2));
+            return Ok((Instruction::from_u16(low), 2));
         }
 
         let high = *idx
             .checked_add(1)
-            .and_then(|i| self.instructions.get(i))
+            .and_then(|i| segment.instructions.get(i))
             .ok_or(FetchError::OutOfRange { pc })?;
 
         let raw = u32::from(low) | (u32::from(high) << 16);
