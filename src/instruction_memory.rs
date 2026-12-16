@@ -2530,171 +2530,204 @@ mod test {
         }
     }
 
-    // fn make_mem(base: u64, halfwords: &[u16]) -> InstructionMemory {
-    //     // Swap to `InstructionMemory::new(base, halfwords.to_vec())` if backed by Vec<u16>
-    //     let bytes: Vec<u8> = halfwords.iter().flat_map(|h| h.to_le_bytes()).collect();
-    //
-    //     InstructionMemory::from_bytes(base, bytes)
-    // }
-    //
-    // #[test]
-    // fn fetch_mixed_16_and_32_bit_stream() {
-    //     let base = 0x1000;
-    //     let mem = make_mem(
-    //         base,
-    //         &[
-    //             0x00fd, // 0x1000 (2B): c.addi x1, 31
-    //             0x02b3, 0x0073, // 0x1002 (4B): add x5, x6, x7 (straddles 0x1004)
-    //             0x9002, // 0x1006 (2B): c.ebreak
-    //             0x0073, 0x0000, // 0x1008 (4B): ecall (4-byte aligned)
-    //             0x0001, // 0x100c (2B): c.nop (final 2 bytes of segment)
-    //         ],
-    //     );
-    //
-    //     let expected = [
-    //         (
-    //             Instruction::AluIType {
-    //                 rd: 1,
-    //                 rs1: 1,
-    //                 imm: 31,
-    //                 op: AluOp::Add,
-    //                 width: WordSize::Double,
-    //             },
-    //             2,
-    //         ),
-    //         (
-    //             Instruction::AluRType {
-    //                 rd: 5,
-    //                 rs1: 6,
-    //                 rs2: 7,
-    //                 op: AluOp::Add,
-    //                 width: WordSize::Double,
-    //             },
-    //             4,
-    //         ),
-    //         (Instruction::EBreak, 2),
-    //         (Instruction::ECall, 4),
-    //         (
-    //             Instruction::AluIType {
-    //                 rd: 0,
-    //                 rs1: 0,
-    //                 imm: 0,
-    //                 op: AluOp::Add,
-    //                 width: WordSize::Double,
-    //             },
-    //             2,
-    //         ),
-    //     ];
-    //
-    //     let mut pc = base;
-    //     for (expected_instr, expected_len) in expected {
-    //         let (instr, len) = mem.fetch(pc).expect("valid instruction");
-    //         assert_eq!(instr, expected_instr);
-    //         assert_eq!(len, expected_len);
-    //         pc += len;
-    //     }
-    //
-    //     assert_eq!(pc, base + 14);
-    //     assert_eq!(mem.fetch(pc), Err(FetchError::OutOfRange { pc }));
-    // }
-    //
-    // #[test]
-    // fn fetch_32bit_starting_at_2byte_aligned_address() {
-    //     let base = 0x1000;
-    //     // 0x8001_0093 = addi x1, x2, -2048 -> low halfword 0x0093, high halfword 0x8001
-    //     let mem = make_mem(base, &[0x0001, 0x0093, 0x8001]);
-    //
-    //     assert_eq!(
-    //         mem.fetch(base + 2),
-    //         Ok((
-    //             Instruction::AluIType {
-    //                 rd: 1,
-    //                 rs1: 2,
-    //                 imm: -2048,
-    //                 op: AluOp::Add,
-    //                 width: WordSize::Double,
-    //             },
-    //             4,
-    //         ))
-    //     );
-    // }
-    //
-    // #[test]
-    // fn fetch_compressed_in_final_two_bytes_does_not_overread() {
-    //     // Segment is only 2 bytes total — eager 4-byte fetch would falsely return OutOfRange
-    //     let single = make_mem(0x2000, &[0x9002]);
-    //     assert_eq!(single.fetch(0x2000), Ok((Instruction::EBreak, 2)));
-    //     assert_eq!(
-    //         single.fetch(0x2002),
-    //         Err(FetchError::OutOfRange { pc: 0x2002 })
-    //     );
-    //
-    //     // Odd multiple of 2 bytes (6 bytes): 32-bit instruction followed by trailing 16-bit
-    //     let trailing = make_mem(0x2000, &[0x0073, 0x0000, 0x9002]);
-    //     assert_eq!(trailing.fetch(0x2000), Ok((Instruction::ECall, 4)));
-    //     assert_eq!(trailing.fetch(0x2004), Ok((Instruction::EBreak, 2)));
-    //     assert_eq!(
-    //         trailing.fetch(0x2006),
-    //         Err(FetchError::OutOfRange { pc: 0x2006 })
-    //     );
-    // }
-    //
-    // #[test]
-    // fn fetch_truncated_32bit_at_segment_end_is_out_of_range() {
-    //     // Low halfword ends in 0b11 (indicates 32-bit instruction), but high halfword is missing
-    //     let mem = make_mem(0x1000, &[0x0001, 0x0073]);
-    //
-    //     assert_eq!(
-    //         mem.fetch(0x1000),
-    //         Ok((
-    //             Instruction::AluIType {
-    //                 rd: 0,
-    //                 rs1: 0,
-    //                 imm: 0,
-    //                 op: AluOp::Add,
-    //                 width: WordSize::Double,
-    //             },
-    //             2,
-    //         ))
-    //     );
-    //     assert_eq!(
-    //         mem.fetch(0x1002),
-    //         Err(FetchError::OutOfRange { pc: 0x1002 })
-    //     );
-    //
-    //     // Single-halfword segment starting with a 32-bit prefix
-    //     let only_low = make_mem(0x1000, &[0x02b3]);
-    //     assert_eq!(
-    //         only_low.fetch(0x1000),
-    //         Err(FetchError::OutOfRange { pc: 0x1000 })
-    //     );
-    // }
-    //
-    // #[test]
-    // fn fetch_odd_addresses_are_misaligned() {
-    //     let mem = make_mem(0x1000, &[0x0001, 0x0073, 0x0000]);
-    //
-    //     for pc in [0x0fff, 0x1001, 0x1003, 0x1005, u64::MAX] {
-    //         assert_eq!(mem.fetch(pc), Err(FetchError::Misaligned { pc }));
-    //     }
-    // }
-    //
-    // #[test]
-    // fn fetch_out_of_range_and_illegal_compressed() {
-    //     // 0x0000 is a valid 2-byte fetch that decodes to Instruction::Illegal
-    //     let mem = make_mem(0x1000, &[0x0000]);
-    //
-    //     assert_eq!(
-    //         mem.fetch(0x0ffe),
-    //         Err(FetchError::OutOfRange { pc: 0x0ffe })
-    //     );
-    //     assert_eq!(
-    //         mem.fetch(0x1000),
-    //         Ok((Instruction::Illegal(IllegalEncoding { instruction: 0 }), 2,))
-    //     );
-    //     assert_eq!(
-    //         mem.fetch(0x1002),
-    //         Err(FetchError::OutOfRange { pc: 0x1002 })
-    //     );
-    // }
+    fn make_segment(base: u64, halfwords: &[u16]) -> CodeSegment {
+        let bytes: Vec<u8> = halfwords.iter().flat_map(|h| h.to_le_bytes()).collect();
+
+        CodeSegment::from_bytes(&bytes, base).expect("valid test code segment")
+    }
+
+    fn make_mem(base: u64, halfwords: &[u16]) -> InstructionMemory {
+        let bytes: Vec<u8> = halfwords.iter().flat_map(|h| h.to_le_bytes()).collect();
+
+        InstructionMemory::from_bytes(&bytes, base).expect("valid test instruction memory")
+    }
+
+    #[test]
+    fn fetch_mixed_16_and_32_bit_stream() {
+        let base = 0x1000;
+        let mem = make_mem(
+            base,
+            &[
+                0x00fd, // 0x1000 (2B): c.addi x1, 31
+                0x02b3, 0x0073, // 0x1002 (4B): add x5, x6, x7 (straddles 0x1004)
+                0x9002, // 0x1006 (2B): c.ebreak
+                0x0073, 0x0000, // 0x1008 (4B): ecall (4-byte aligned)
+                0x0001, // 0x100c (2B): c.nop (final 2 bytes of segment)
+            ],
+        );
+
+        let expected = [
+            (
+                Instruction::AluIType {
+                    rd: 1,
+                    rs1: 1,
+                    imm: 31,
+                    op: AluOp::Add,
+                    width: WordSize::Double,
+                },
+                2,
+            ),
+            (
+                Instruction::AluRType {
+                    rd: 5,
+                    rs1: 6,
+                    rs2: 7,
+                    op: AluOp::Add,
+                    width: WordSize::Double,
+                },
+                4,
+            ),
+            (Instruction::EBreak, 2),
+            (Instruction::ECall, 4),
+            (
+                Instruction::AluIType {
+                    rd: 0,
+                    rs1: 0,
+                    imm: 0,
+                    op: AluOp::Add,
+                    width: WordSize::Double,
+                },
+                2,
+            ),
+        ];
+
+        let mut pc = base;
+        for (expected_instr, expected_len) in expected {
+            let (instr, len) = mem.fetch(pc).expect("valid instruction");
+            assert_eq!(instr, expected_instr);
+            assert_eq!(len, expected_len);
+            pc += len;
+        }
+
+        assert_eq!(pc, base + 14);
+        assert_eq!(mem.fetch(pc), Err(FetchError::OutOfRange { pc }));
+    }
+
+    #[test]
+    fn fetch_32bit_starting_at_2byte_aligned_address() {
+        let base = 0x1000;
+        // 0x8001_0093 = addi x1, x2, -2048 -> low halfword 0x0093, high halfword 0x8001
+        let mem = make_mem(base, &[0x0001, 0x0093, 0x8001]);
+
+        assert_eq!(
+            mem.fetch(base + 2),
+            Ok((
+                Instruction::AluIType {
+                    rd: 1,
+                    rs1: 2,
+                    imm: -2048,
+                    op: AluOp::Add,
+                    width: WordSize::Double,
+                },
+                4,
+            ))
+        );
+    }
+
+    #[test]
+    fn fetch_compressed_in_final_two_bytes_does_not_overread() {
+        // Segment is only 2 bytes total — eager 4-byte fetch would falsely return OutOfRange
+        let single = make_mem(0x2000, &[0x9002]);
+        assert_eq!(single.fetch(0x2000), Ok((Instruction::EBreak, 2)));
+        assert_eq!(
+            single.fetch(0x2002),
+            Err(FetchError::OutOfRange { pc: 0x2002 })
+        );
+
+        // Odd multiple of 2 bytes (6 bytes): 32-bit instruction followed by trailing 16-bit
+        let trailing = make_mem(0x2000, &[0x0073, 0x0000, 0x9002]);
+        assert_eq!(trailing.fetch(0x2000), Ok((Instruction::ECall, 4)));
+        assert_eq!(trailing.fetch(0x2004), Ok((Instruction::EBreak, 2)));
+        assert_eq!(
+            trailing.fetch(0x2006),
+            Err(FetchError::OutOfRange { pc: 0x2006 })
+        );
+    }
+
+    #[test]
+    fn fetch_truncated_32bit_at_segment_end_is_out_of_range() {
+        // Low halfword ends in 0b11 (indicates 32-bit instruction), but high halfword is missing
+        let mem = make_mem(0x1000, &[0x0001, 0x0073]);
+
+        assert_eq!(
+            mem.fetch(0x1000),
+            Ok((
+                Instruction::AluIType {
+                    rd: 0,
+                    rs1: 0,
+                    imm: 0,
+                    op: AluOp::Add,
+                    width: WordSize::Double,
+                },
+                2,
+            ))
+        );
+        assert_eq!(
+            mem.fetch(0x1002),
+            Err(FetchError::OutOfRange { pc: 0x1002 })
+        );
+
+        // Single-halfword segment starting with a 32-bit prefix
+        let only_low = make_mem(0x1000, &[0x02b3]);
+        assert_eq!(
+            only_low.fetch(0x1000),
+            Err(FetchError::OutOfRange { pc: 0x1000 })
+        );
+    }
+
+    #[test]
+    fn fetch_odd_addresses_are_misaligned() {
+        let mem = make_mem(0x1000, &[0x0001, 0x0073, 0x0000]);
+
+        for pc in [0x0fff, 0x1001, 0x1003, 0x1005, u64::MAX] {
+            assert_eq!(mem.fetch(pc), Err(FetchError::Misaligned { pc }));
+        }
+    }
+
+    #[test]
+    fn fetch_out_of_range_and_illegal_compressed() {
+        // 0x0000 is a valid 2-byte fetch that decodes to Instruction::Illegal
+        let mem = make_mem(0x1000, &[0x0000]);
+
+        assert_eq!(
+            mem.fetch(0x0ffe),
+            Err(FetchError::OutOfRange { pc: 0x0ffe })
+        );
+        assert_eq!(
+            mem.fetch(0x1000),
+            Ok((Instruction::Illegal(IllegalEncoding { instruction: 0 }), 2))
+        );
+        assert_eq!(
+            mem.fetch(0x1002),
+            Err(FetchError::OutOfRange { pc: 0x1002 })
+        );
+    }
+
+    #[test]
+    fn fetch_across_disjoint_segments_and_gaps() {
+        // Deliberately passed out of address order to verify sorting on construction
+        let high_seg = make_segment(0x4000, &[0x0073, 0x0000]); // ecall
+        let low_seg = make_segment(0x1000, &[0x9002, 0x02b3]); // c.ebreak + trailing 32-bit low halfword
+
+        let mem = InstructionMemory::from_segments(vec![high_seg, low_seg])
+            .expect("non-overlapping segments");
+
+        assert_eq!(mem.fetch(0x1000), Ok((Instruction::EBreak, 2)));
+        // Must not read across the unmapped gap into 0x4000
+        assert_eq!(
+            mem.fetch(0x1002),
+            Err(FetchError::OutOfRange { pc: 0x1002 })
+        );
+        // Unmapped gap
+        assert_eq!(
+            mem.fetch(0x2000),
+            Err(FetchError::OutOfRange { pc: 0x2000 })
+        );
+        // Second segment
+        assert_eq!(mem.fetch(0x4000), Ok((Instruction::ECall, 4)));
+        assert_eq!(
+            mem.fetch(0x4004),
+            Err(FetchError::OutOfRange { pc: 0x4004 })
+        );
+    }
 }
