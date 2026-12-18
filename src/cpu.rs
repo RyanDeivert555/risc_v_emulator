@@ -88,6 +88,7 @@ pub enum InvalidElfError {
     UnsupportedClass(u8),
     UnsupportedEndianness(u8),
     UnsupportedVersion,
+    UnsupportedAbi(u8),
     UnsupportedType(u16),
     UnsupportedArchitecture(u16),
     UnsupportedFlags(u32),
@@ -363,7 +364,10 @@ impl Cpu {
             return Err(InvalidElfError::UnsupportedVersion.into());
         }
 
-        // TODO: check abi?
+        let abi = elf[7];
+        if abi != 0 && abi != 3 {
+            return Err(InvalidElfError::UnsupportedAbi(abi).into());
+        }
 
         let et_exec = read_u16(elf, 0x10)?;
         if et_exec != 2 {
