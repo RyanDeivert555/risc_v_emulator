@@ -745,7 +745,7 @@ impl Cpu {
     fn syscall(&mut self) -> Result<ExecutionResult, CpuStepError> {
         let sys = self.register_file.read(RegisterFile::A7);
 
-        // https://jborza.com/post/2021-05-11-riscv-linux-syscalls
+        // https://syscall.sh/riscv64/
         match sys {
             93 => {
                 let status_code = self.register_file.read(RegisterFile::A0) as i32;
