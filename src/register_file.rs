@@ -19,7 +19,6 @@ impl RegisterFile {
     pub const A5: u8 = 15;
     #[allow(unused, reason = "Register not used yet")]
     pub const A6: u8 = 16;
-    #[allow(unused, reason = "Register not used yet")]
     pub const A7: u8 = 17;
 
     pub fn new() -> Self {
