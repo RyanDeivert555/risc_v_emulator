@@ -13,6 +13,7 @@ use crate::{
 
 const STACK_SIZE: usize = 4096;
 const PAGE_SIZE: u64 = 1 << 12;
+const THREAD_ID: u64 = 1;
 const ID: u64 = 1000;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -97,6 +98,7 @@ pub enum InvalidElfError {
     UnsupportedType(u16),
     UnsupportedArchitecture(u16),
     UnsupportedFlags(u32),
+    DynamicInterpreterUnsupported,
     InvalidProgramHeaderTable,
     InvalidSegment,
     NoExecutableSegment,
@@ -364,7 +366,11 @@ impl Cpu {
             return Err(CpuCreationError::RamMisalign);
         }
 
+        const ET_EXEC: u16 = 2;
+        const ET_DYN: u16 = 3;
+
         const PT_LOAD: u32 = 1;
+        const PT_INTERP: u32 = 3;
         const PF_X: u32 = 0x1;
 
         const EF_RISCV_FLOAT_ABI_MASK: u32 = 0x0006;
@@ -425,9 +431,9 @@ impl Cpu {
             return Err(InvalidElfError::UnsupportedAbi(abi).into());
         }
 
-        let et_exec = read_u16(elf, 0x10)?;
-        if et_exec != 2 {
-            return Err(InvalidElfError::UnsupportedType(et_exec).into());
+        let e_type = read_u16(elf, 0x10)?;
+        if e_type != ET_EXEC && e_type != ET_DYN {
+            return Err(InvalidElfError::UnsupportedType(e_type).into());
         }
 
         let e_machine = read_u16(elf, 0x12)?;
@@ -448,10 +454,7 @@ impl Cpu {
             return Err(InvalidElfError::UnsupportedFlags(e_flags).into());
         }
 
-        let pc = read_u64(elf, 0x18)?;
-        if !pc.is_multiple_of(2) {
-            return Err(InvalidElfError::InvalidEntryPoint { pc }.into());
-        }
+        let raw_entry = read_u64(elf, 0x18)?;
 
         let ph_offset =
             usize::try_from(read_u64(elf, 0x20)?).map_err(|_| InvalidElfError::Truncated)?;
@@ -468,6 +471,39 @@ impl Cpu {
         let ph_table_end = ph_offset
             .checked_add(ph_table_size)
             .ok_or(InvalidElfError::InvalidProgramHeaderTable)?;
+        let ph_table = elf
+            .get(ph_offset..ph_table_end)
+            .ok_or(InvalidElfError::Truncated)?;
+
+        // reject dynamic binaries and find required PIE alignment
+        let mut max_align = PAGE_SIZE;
+        for ph in ph_table.chunks_exact(ph_size) {
+            match read_u32(ph, 0x00)? {
+                PT_INTERP => return Err(InvalidElfError::DynamicInterpreterUnsupported.into()),
+                PT_LOAD => {
+                    let align = read_u64(ph, 0x30)?;
+                    if align > 1 && !align.is_power_of_two() {
+                        return Err(InvalidElfError::InvalidSegment.into());
+                    }
+
+                    max_align = max_align.max(align);
+                }
+                _ => {}
+            }
+        }
+
+        let load_bias = match e_type {
+            ET_EXEC => 0,
+            ET_DYN => max_align,
+            _ => unreachable!(),
+        };
+
+        let pc = raw_entry
+            .checked_add(load_bias)
+            .ok_or(InvalidElfError::InvalidEntryPoint { pc: raw_entry })?;
+        if !pc.is_multiple_of(2) {
+            return Err(InvalidElfError::InvalidEntryPoint { pc }.into());
+        }
 
         let data_memory = DataMemory::new(ram_size);
         let mut code_segments = Vec::new();
@@ -475,18 +511,7 @@ impl Cpu {
         let mut max_vaddr = 0u64;
         let mut phdr_vaddr = None;
 
-        for i in 0..ph_count {
-            let header_start = i
-                .checked_mul(ph_size)
-                .and_then(|off| ph_offset.checked_add(off))
-                .ok_or(InvalidElfError::InvalidProgramHeaderTable)?;
-            let header_end = header_start
-                .checked_add(ph_size)
-                .ok_or(InvalidElfError::InvalidProgramHeaderTable)?;
-            let ph = elf
-                .get(header_start..header_end)
-                .ok_or(InvalidElfError::Truncated)?;
-
+        for ph in ph_table.chunks_exact(ph_size) {
             // skip non-loadable segments
             if read_u32(ph, 0x00)? != PT_LOAD {
                 continue;
@@ -495,7 +520,9 @@ impl Cpu {
             let flags = read_u32(ph, 0x04)?;
             let file_offset =
                 usize::try_from(read_u64(ph, 0x08)?).map_err(|_| InvalidElfError::Truncated)?;
-            let vaddr = read_u64(ph, 0x10)?;
+            let vaddr = read_u64(ph, 0x10)?
+                .checked_add(load_bias)
+                .ok_or(InvalidElfError::InvalidSegment)?;
             let file_size_u64 = read_u64(ph, 0x20)?;
             let mem_size = read_u64(ph, 0x28)?;
 
@@ -576,6 +603,10 @@ impl Cpu {
 
         if !valid_pc {
             return Err(InvalidElfError::InvalidEntryPoint { pc }.into());
+        }
+
+        if e_type == ET_DYN && phdr_vaddr.is_none() {
+            return Err(InvalidElfError::InvalidProgramHeaderTable.into());
         }
 
         let instruction_memory =
@@ -1023,6 +1054,21 @@ impl Cpu {
         }
     }
 
+    fn sys_set_tid_address(&mut self) -> Result<u64, ErrNo> {
+        // TODO: stub for now
+        Ok(THREAD_ID)
+    }
+
+    fn sys_ioctl(&mut self) -> Result<u64, ErrNo> {
+        let fd = self.register_file.read(RegisterFile::A0) as Fd;
+
+        if self.syscall_context.is_open(fd) {
+            Err(ErrNo::ENOTTY)
+        } else {
+            Err(ErrNo::EBADF)
+        }
+    }
+
     fn syscall(&mut self) -> Result<ExecutionResult, CpuStepError> {
         let sys = self.register_file.read(RegisterFile::A7);
 
@@ -1032,6 +1078,7 @@ impl Cpu {
         // https://syscall.sh/riscv64/
         // https://www.chromium.org/chromium-os/developer-library/reference/linux-constants/errnos/
         let result = match sys {
+            29 => self.sys_ioctl(),
             56 => self.sys_openat(),
             57 => self.sys_close(),
             62 => self.sys_lseek(),
@@ -1044,6 +1091,7 @@ impl Cpu {
 
                 return Ok(ExecutionResult::Exit(status_code as _));
             }
+            96 => self.sys_set_tid_address(),
 
             other => return Err(CpuStepError::UnsupportedSyscall(other)),
         };

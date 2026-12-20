@@ -25,6 +25,7 @@ impl ErrNo {
     pub const EISDIR: Self = Self(21);
     pub const EINVAL: Self = Self(22);
     pub const EMFILE: Self = Self(24);
+    pub const ENOTTY: Self = Self(25);
     pub const ESPIPE: Self = Self(29);
     pub const EPIPE: Self = Self(32);
     pub const ENAMETOOLONG: Self = Self(33);
