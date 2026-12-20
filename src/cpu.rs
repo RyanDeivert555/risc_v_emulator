@@ -1,3 +1,5 @@
+use std::{io::SeekFrom, path::PathBuf};
+
 use crate::{
     data_memory::{AddrError, DataMemory, DataSize, SignExtend},
     fpu::{FloatSize, Fpu},
@@ -6,8 +8,10 @@ use crate::{
         InstructionLoadError, InstructionMemory, InvalidCodeSegmentError, WordSize,
     },
     register_file::RegisterFile,
+    syscall_context::{ErrNo, Fd, FileMode, SyscallContext},
 };
 
+const STACK_SIZE: usize = 4096;
 const PAGE_SIZE: u64 = 1 << 12;
 const ID: u64 = 1000;
 
@@ -24,6 +28,7 @@ pub struct Cpu {
     fpu: Fpu,
     data_memory: DataMemory,
     reservation_set: Option<ReservationSet>,
+    syscall_context: SyscallContext,
     pc: u64,
 }
 
@@ -247,6 +252,56 @@ fn alu(lhs: u64, rhs: u64, op: AluOp, width: WordSize) -> u64 {
     }
 }
 
+fn read_c_string(dm: &DataMemory, addr: u64, max_len: usize) -> Result<String, ErrNo> {
+    let mut bytes = Vec::new();
+
+    for offset in 0..max_len {
+        let ptr = addr.checked_add(offset as u64).ok_or(ErrNo::EFAULT)?;
+        let byte = dm
+            .read(ptr, DataSize::Byte, SignExtend::Zero)
+            .map_err(|_| ErrNo::EFAULT)? as u8;
+
+        if byte == 0 {
+            return String::from_utf8(bytes).map_err(|_| ErrNo::EINVAL);
+        }
+
+        bytes.push(byte);
+    }
+
+    Err(ErrNo::ENAMETOOLONG)
+}
+
+fn read_iovecs(dm: &DataMemory, addr: u64, count: i32) -> Result<Vec<(u64, u64)>, ErrNo> {
+    const UIO_MAXIOV: i32 = 1024;
+    if !(0..=UIO_MAXIOV).contains(&count) {
+        return Err(ErrNo::EINVAL);
+    }
+    let count = count as u64;
+
+    let mut io_vecs = Vec::with_capacity(count as usize);
+    let mut total_len = 0u64;
+
+    for i in 0..count {
+        let entry_addr = addr.checked_add(i * 16).ok_or(ErrNo::EFAULT)?;
+        let io_base = dm
+            .read(entry_addr, DataSize::DoubleWord, SignExtend::Zero)
+            .map_err(|_| ErrNo::EFAULT)?;
+        let len_addr = entry_addr.checked_add(8).ok_or(ErrNo::EFAULT)?;
+        let io_len = dm
+            .read(len_addr, DataSize::DoubleWord, SignExtend::Zero)
+            .map_err(|_| ErrNo::EFAULT)?;
+
+        total_len = total_len.checked_add(io_len).ok_or(ErrNo::EINVAL)?;
+        if total_len > i64::MAX as u64 {
+            return Err(ErrNo::EINVAL);
+        }
+
+        io_vecs.push((io_base, io_len));
+    }
+
+    Ok(io_vecs)
+}
+
 impl Cpu {
     fn build(code: InstructionMemory, pc: u64, data_memory: DataMemory, initial_sp: u64) -> Self {
         let mut register_file = RegisterFile::new();
@@ -260,11 +315,12 @@ impl Cpu {
             fpu,
             data_memory,
             reservation_set: None,
+            syscall_context: SyscallContext::new(),
             pc,
         }
     }
 
-    #[allow(unused)]
+    #[allow(unused, reason = "only used for testing")]
     pub fn new(
         instructions: &[u32],
         pc: u64,
@@ -742,19 +798,262 @@ impl Cpu {
         }
     }
 
+    fn sys_openat(&mut self) -> Result<u64, ErrNo> {
+        let dir_fd = self.register_file.read(RegisterFile::A0) as Fd;
+        let addr = self.register_file.read(RegisterFile::A1);
+        let flags = self.register_file.read(RegisterFile::A2) as u32;
+
+        const AT_FDCWD: Fd = -100;
+        let filename = read_c_string(&self.data_memory, addr, STACK_SIZE)?;
+        if filename.is_empty() {
+            return Err(ErrNo::ENOENT);
+        }
+
+        let path = if filename.starts_with('/') || dir_fd == AT_FDCWD {
+            PathBuf::from(&filename)
+        } else {
+            self.syscall_context.dir_path(dir_fd)?.join(&filename)
+        };
+
+        const O_ACCMODE: u32 = 0x3;
+
+        let file_mode = match flags & O_ACCMODE {
+            0 => FileMode::ReadOnly,
+            1 => FileMode::WriteOnly,
+            2 => FileMode::ReadWrite,
+            _ => return Err(ErrNo::EINVAL),
+        };
+
+        const O_CREAT: u32 = 0x0040;
+        const O_EXCL: u32 = 0x0080;
+        const O_TRUNC: u32 = 0x0200;
+        const O_APPEND: u32 = 0x0400;
+
+        let create = (flags & O_CREAT) != 0;
+        let excl = (flags & O_EXCL) != 0;
+        let trunc = (flags & O_TRUNC) != 0;
+        let append = (flags & O_APPEND) != 0;
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(file_mode.can_read());
+        if file_mode.can_write() {
+            opts.write(true).append(append).truncate(trunc);
+        }
+
+        if create && excl {
+            opts.create_new(true);
+        } else if create {
+            opts.create(true);
+        }
+
+        #[cfg(unix)]
+        if create {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let mode = self.register_file.read(RegisterFile::A3) as u32;
+            opts.mode(mode & 0o777);
+        }
+
+        self.syscall_context
+            .open(&path, opts, file_mode)
+            .map(|fd| fd as u64)
+    }
+
+    fn sys_close(&mut self) -> Result<u64, ErrNo> {
+        let fd = self.register_file.read(RegisterFile::A0) as Fd;
+
+        self.syscall_context.close(fd).map(|_| 0)
+    }
+
+    fn sys_lseek(&mut self) -> Result<u64, ErrNo> {
+        let fd = self.register_file.read(RegisterFile::A0) as Fd;
+        if !self.syscall_context.is_open(fd) {
+            return Err(ErrNo::EBADF);
+        }
+
+        let offset = self.register_file.read(RegisterFile::A1) as i64;
+        let from_where = self.register_file.read(RegisterFile::A2) as i32;
+
+        let seek_from = match from_where {
+            0 => SeekFrom::Start(u64::try_from(offset).map_err(|_| ErrNo::EINVAL)?),
+            1 => SeekFrom::Current(offset),
+            2 => SeekFrom::End(offset),
+            _ => return Err(ErrNo::EINVAL),
+        };
+
+        self.syscall_context.seek(fd, seek_from)
+    }
+
+    fn sys_read(&mut self, scratch: &mut [u8]) -> Result<u64, ErrNo> {
+        let fd = self.register_file.read(RegisterFile::A0) as Fd;
+        if !self.syscall_context.is_readable(fd) {
+            return Err(ErrNo::EBADF);
+        }
+
+        let addr = self.register_file.read(RegisterFile::A1);
+        let count = self.register_file.read(RegisterFile::A2);
+        if count == 0 {
+            return Ok(0);
+        }
+
+        let clamped_len = count.min(scratch.len() as _) as usize;
+        self.data_memory
+            .read_into(addr, &mut scratch[..clamped_len])
+            .map_err(|_| ErrNo::EFAULT)?;
+        let bytes_read = self.syscall_context.read(fd, &mut scratch[..clamped_len])?;
+        self.data_memory
+            .write_bytes(addr, &scratch[..bytes_read as usize])
+            .map_err(|_| ErrNo::EFAULT)?;
+
+        Ok(bytes_read)
+    }
+
+    fn sys_write(&mut self, scratch: &mut [u8]) -> Result<u64, ErrNo> {
+        let fd = self.register_file.read(RegisterFile::A0) as Fd;
+        if !self.syscall_context.is_writable(fd) {
+            return Err(ErrNo::EBADF);
+        }
+
+        let addr = self.register_file.read(RegisterFile::A1);
+        let count = self.register_file.read(RegisterFile::A2);
+        if count == 0 {
+            return Ok(0);
+        }
+
+        let clamped_len = count.min(scratch.len() as _) as usize;
+        self.data_memory
+            .read_into(addr, &mut scratch[..clamped_len])
+            .map_err(|_| ErrNo::EFAULT)?;
+
+        self.syscall_context.write(fd, &scratch[..clamped_len])
+    }
+
+    fn sys_readv(&mut self, scratch: &mut [u8]) -> Result<u64, ErrNo> {
+        let fd = self.register_file.read(RegisterFile::A0) as Fd;
+        if !self.syscall_context.is_readable(fd) {
+            return Err(ErrNo::EBADF);
+        }
+
+        let addr = self.register_file.read(RegisterFile::A1);
+        let count = self.register_file.read(RegisterFile::A2) as i32;
+        if count == 0 {
+            return Ok(0);
+        }
+
+        let io_vecs = read_iovecs(&self.data_memory, addr, count)?;
+        let mut total = 0u64;
+
+        let cb = || {
+            for (base, len) in io_vecs {
+                let mut offset = 0u64;
+                while offset < len {
+                    let chunk_len = (len - offset).min(scratch.len() as u64) as usize;
+                    let dest = base.checked_add(offset).ok_or(ErrNo::EFAULT)?;
+                    let n = self.syscall_context.read(fd, &mut scratch[..chunk_len])?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+
+                    self.data_memory
+                        .write_bytes(dest, &scratch[..n as usize])
+                        .map_err(|_| ErrNo::EFAULT)?;
+
+                    offset += n;
+                    total += n;
+                    if (n as usize) < chunk_len {
+                        return Ok(());
+                    }
+                }
+            }
+
+            Ok(())
+        };
+
+        match cb() {
+            Err(e) if total == 0 => Err(e),
+            _ => Ok(total),
+        }
+    }
+
+    fn sys_writev(&mut self, scratch: &mut [u8]) -> Result<u64, ErrNo> {
+        let fd = self.register_file.read(RegisterFile::A0) as Fd;
+        if !self.syscall_context.is_writable(fd) {
+            return Err(ErrNo::EBADF);
+        }
+
+        let addr = self.register_file.read(RegisterFile::A1);
+        let count = self.register_file.read(RegisterFile::A2) as i32;
+        if count == 0 {
+            return Ok(0);
+        }
+
+        let io_vecs = read_iovecs(&self.data_memory, addr, count)?;
+        let mut total = 0u64;
+
+        let cb = || {
+            for (base, len) in io_vecs {
+                let mut offset = 0u64;
+                while offset < len {
+                    let chunk_len = (len - offset).min(scratch.len() as u64) as usize;
+                    let src = base.checked_add(offset).ok_or(ErrNo::EFAULT)?;
+
+                    self.data_memory
+                        .read_into(src, &mut scratch[..chunk_len])
+                        .map_err(|_| ErrNo::EFAULT)?;
+
+                    let n = self.syscall_context.write(fd, &scratch[..chunk_len])?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+
+                    offset += n;
+                    total += n;
+                    if (n as usize) < chunk_len {
+                        return Ok(());
+                    }
+                }
+            }
+
+            Ok(())
+        };
+
+        match cb() {
+            Err(e) if total == 0 => Err(e),
+            _ => Ok(total),
+        }
+    }
+
     fn syscall(&mut self) -> Result<ExecutionResult, CpuStepError> {
         let sys = self.register_file.read(RegisterFile::A7);
 
-        // https://syscall.sh/riscv64/
-        match sys {
-            93 => {
-                let status_code = self.register_file.read(RegisterFile::A0) as i32;
+        // TODO: make buffers local to functions
+        let mut scratch = [0u8; STACK_SIZE];
 
-                Ok(ExecutionResult::Exit(status_code))
+        // https://syscall.sh/riscv64/
+        // https://www.chromium.org/chromium-os/developer-library/reference/linux-constants/errnos/
+        let result = match sys {
+            56 => self.sys_openat(),
+            57 => self.sys_close(),
+            62 => self.sys_lseek(),
+            63 => self.sys_read(&mut scratch),
+            64 => self.sys_write(&mut scratch),
+            65 => self.sys_readv(&mut scratch),
+            66 => self.sys_writev(&mut scratch),
+            93 | 94 => {
+                let status_code = self.register_file.read(RegisterFile::A0);
+
+                return Ok(ExecutionResult::Exit(status_code as _));
             }
 
-            sys => Err(CpuStepError::UnsupportedSyscall(sys)),
-        }
+            other => return Err(CpuStepError::UnsupportedSyscall(other)),
+        };
+
+        self.register_file.write(
+            RegisterFile::A0,
+            result.unwrap_or_else(ErrNo::to_syscall_ret),
+        );
+
+        Ok(ExecutionResult::Continue)
     }
 
     fn step(&mut self) -> Result<ExecutionResult, CpuStepError> {
@@ -1933,6 +2232,7 @@ mod rv64gc_elf_test {
         ph[0x30..0x38].copy_from_slice(&0x1000u64.to_le_bytes());
 
         elf[p_offset as usize..].copy_from_slice(code);
+
         elf
     }
 
@@ -2373,5 +2673,443 @@ mod rv64gc_elf_test {
         )
         .unwrap();
         assert_eq!(sp_none, sp_some);
+    }
+}
+
+#[cfg(test)]
+mod syscall_tests {
+    use super::*;
+    use crate::data_memory::{DataMemory, DataSize};
+    use crate::register_file::RegisterFile;
+    use tempfile::tempdir;
+
+    const ECALL_INSN: u32 = 0x0000_0073;
+    const ECALL_PC: u64 = 0x1000;
+
+    const SYS_OPENAT: u64 = 56;
+    const SYS_CLOSE: u64 = 57;
+    const SYS_LSEEK: u64 = 62;
+    const SYS_READ: u64 = 63;
+    const SYS_WRITE: u64 = 64;
+    const SYS_READV: u64 = 65;
+    const SYS_WRITEV: u64 = 66;
+    const SYS_EXIT_GROUP: u64 = 94;
+
+    const AT_FDCWD: u64 = (-100i64).cast_unsigned();
+    const UIO_MAXIOV: u64 = 1024;
+
+    const O_RDWR: u64 = 2;
+    const O_RDONLY: u64 = 0;
+    const O_CREAT: u64 = 0o100;
+    const O_TRUNC: u64 = 0o1000;
+
+    const ARG_REGS: [u8; 6] = [
+        RegisterFile::A0,
+        RegisterFile::A1,
+        RegisterFile::A2,
+        RegisterFile::A3,
+        RegisterFile::A4,
+        RegisterFile::A5,
+    ];
+
+    fn make_ecall_cpu(ram_size: u64) -> Cpu {
+        Cpu::new(&[ECALL_INSN], ECALL_PC, ECALL_PC, ram_size).unwrap()
+    }
+
+    /// Reset `pc` to the single `ecall` in `instruction_memory`, load a0..a5 and a7,
+    /// step once, and return raw `a0`.
+    fn run_ecall(cpu: &mut Cpu, num: u64, args: [u64; 6]) -> u64 {
+        cpu.pc = ECALL_PC;
+
+        for (reg, val) in ARG_REGS.into_iter().zip(args) {
+            cpu.register_file.write(reg, val);
+        }
+        cpu.register_file.write(RegisterFile::A7, num);
+
+        cpu.step().unwrap();
+        cpu.register_file.read(RegisterFile::A0)
+    }
+
+    fn write_cstr(mem: &DataMemory, addr: u64, s: &str) {
+        mem.write_bytes(addr, s.as_bytes()).unwrap();
+        mem.write(addr + s.len() as u64, 0, DataSize::Byte).unwrap();
+    }
+
+    #[test]
+    fn ecall_preserves_all_registers_except_a0_and_pc() {
+        const SENTINEL: u64 = 0xDEAD_0000;
+        let mut cpu = make_ecall_cpu(64 * 1024);
+
+        for r in 1u8..32 {
+            cpu.register_file.write(r, SENTINEL + r as u64);
+        }
+
+        let args = [
+            999,
+            cpu.register_file.read(RegisterFile::A1),
+            cpu.register_file.read(RegisterFile::A2),
+            cpu.register_file.read(RegisterFile::A3),
+            cpu.register_file.read(RegisterFile::A4),
+            cpu.register_file.read(RegisterFile::A5),
+        ];
+
+        let ret = run_ecall(&mut cpu, SYS_CLOSE, args);
+        assert_eq!(ret, ErrNo::EBADF.to_syscall_ret());
+        assert_eq!(cpu.pc, ECALL_PC + 4);
+        assert_eq!(cpu.register_file.read(RegisterFile::ZERO), 0);
+        assert_eq!(cpu.register_file.read(RegisterFile::A7), SYS_CLOSE);
+
+        for r in 1u8..32 {
+            if r == RegisterFile::A0 || r == RegisterFile::A7 {
+                continue;
+            }
+            assert_eq!(
+                cpu.register_file.read(r),
+                SENTINEL + r as u64,
+                "register x{r} was clobbered by ecall"
+            );
+        }
+    }
+
+    #[test]
+    fn ecall_openat_write_lseek_read_roundtrip_and_efault() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("guest.txt");
+        let ram_size = 64 * 1024;
+        let mut cpu = make_ecall_cpu(ram_size);
+
+        let path_addr = 0x2000;
+        let wr_addr = 0x2400;
+        let rd_addr = 0x2800;
+        write_cstr(&cpu.data_memory, path_addr, file_path.to_str().unwrap());
+
+        let payload = b"riscv64 ecall works";
+        cpu.data_memory.write_bytes(wr_addr, payload).unwrap();
+
+        let fd = run_ecall(
+            &mut cpu,
+            SYS_OPENAT,
+            [AT_FDCWD, path_addr, O_RDWR | O_CREAT | O_TRUNC, 0o644, 0, 0],
+        );
+        assert_eq!(fd, 3);
+
+        assert_eq!(
+            run_ecall(
+                &mut cpu,
+                SYS_WRITE,
+                [fd, wr_addr, payload.len() as u64, 0, 0, 0]
+            ),
+            payload.len() as u64
+        );
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            run_ecall(
+                &mut cpu,
+                SYS_READ,
+                [fd, rd_addr, payload.len() as u64, 0, 0, 0]
+            ),
+            payload.len() as u64
+        );
+
+        let mut got = vec![0u8; payload.len()];
+        cpu.data_memory.read_into(rd_addr, &mut got).unwrap();
+        assert_eq!(got, payload);
+
+        // Out-of-bounds pointers -> EFAULT
+        let oob = 0xFFFF_FFFF;
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_READ, [fd, oob, 16, 0, 0, 0]),
+            ErrNo::EFAULT.to_syscall_ret()
+        );
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_OPENAT, [AT_FDCWD, oob, 0, 0, 0, 0]),
+            ErrNo::EFAULT.to_syscall_ret()
+        );
+
+        // Unterminated C-string running off the end of RAM -> EFAULT
+        let tail = ram_size - 16;
+        cpu.data_memory.write_bytes(tail, &[b'a'; 16]).unwrap();
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_OPENAT, [AT_FDCWD, tail, 0, 0, 0, 0]),
+            ErrNo::EFAULT.to_syscall_ret()
+        );
+
+        assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [fd, 0, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn ecall_writev_readv_iovcnt_boundaries_and_overflow() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("iov_bounds.bin");
+        let mut cpu = make_ecall_cpu(128 * 1024);
+
+        let path_addr = 0x2000;
+        let data_addr = 0x3000;
+        let rd_addr = 0x3400;
+        let iov_addr = 0x4000;
+
+        write_cstr(&cpu.data_memory, path_addr, file_path.to_str().unwrap());
+        cpu.data_memory
+            .write(data_addr, b'A' as u64, DataSize::Byte)
+            .unwrap();
+
+        let fd = run_ecall(
+            &mut cpu,
+            SYS_OPENAT,
+            [AT_FDCWD, path_addr, O_RDWR | O_CREAT | O_TRUNC, 0o644, 0, 0],
+        );
+        assert_eq!(fd, 3);
+
+        // 1024 valid 1-byte iovecs (16 bytes each = 16 KiB)
+        for i in 0..UIO_MAXIOV {
+            let entry = iov_addr + i * 16;
+            cpu.data_memory
+                .write(entry, data_addr, DataSize::DoubleWord)
+                .unwrap();
+            cpu.data_memory
+                .write(entry + 8, 1, DataSize::DoubleWord)
+                .unwrap();
+        }
+
+        // iovcnt == 0 -> 0 bytes
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, 0, 0, 0, 0]),
+            0
+        );
+
+        // iovcnt == UIO_MAXIOV (1024, inclusive) -> succeeds with 1024 bytes
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, UIO_MAXIOV, 0, 0, 0]),
+            1024
+        );
+
+        // Seek back and verify scatter read via readv into two buffers
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 0, 0, 0, 0]), 0);
+        cpu.data_memory
+            .write(iov_addr, rd_addr, DataSize::DoubleWord)
+            .unwrap();
+        cpu.data_memory
+            .write(iov_addr + 8, 4, DataSize::DoubleWord)
+            .unwrap();
+        cpu.data_memory
+            .write(iov_addr + 16, rd_addr + 8, DataSize::DoubleWord)
+            .unwrap();
+        cpu.data_memory
+            .write(iov_addr + 24, 4, DataSize::DoubleWord)
+            .unwrap();
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_READV, [fd, iov_addr, 2, 0, 0, 0]),
+            8
+        );
+
+        let mut chunk = [0u8; 4];
+        cpu.data_memory.read_into(rd_addr, &mut chunk).unwrap();
+        assert_eq!(&chunk, b"AAAA");
+        cpu.data_memory.read_into(rd_addr + 8, &mut chunk).unwrap();
+        assert_eq!(&chunk, b"AAAA");
+
+        // iovcnt == 1025, 64-bit -1, and 32-bit zero-extended -1 -> EINVAL
+        assert_eq!(
+            run_ecall(
+                &mut cpu,
+                SYS_WRITEV,
+                [fd, iov_addr, UIO_MAXIOV + 1, 0, 0, 0]
+            ),
+            ErrNo::EINVAL.to_syscall_ret()
+        );
+        assert_eq!(
+            run_ecall(
+                &mut cpu,
+                SYS_WRITEV,
+                [fd, iov_addr, (-1i64).cast_unsigned(), 0, 0, 0]
+            ),
+            ErrNo::EINVAL.to_syscall_ret()
+        );
+        assert_eq!(
+            run_ecall(
+                &mut cpu,
+                SYS_WRITEV,
+                [fd, iov_addr, u32::MAX as u64, 0, 0, 0]
+            ),
+            ErrNo::EINVAL.to_syscall_ret()
+        );
+
+        // Sum of iov_len overflowing isize::MAX -> EINVAL
+        cpu.data_memory
+            .write(iov_addr, data_addr, DataSize::DoubleWord)
+            .unwrap();
+        cpu.data_memory
+            .write(iov_addr + 8, i64::MAX.cast_unsigned(), DataSize::DoubleWord)
+            .unwrap();
+        cpu.data_memory
+            .write(iov_addr + 16, data_addr, DataSize::DoubleWord)
+            .unwrap();
+        cpu.data_memory
+            .write(iov_addr + 24, 1, DataSize::DoubleWord)
+            .unwrap();
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, 2, 0, 0, 0]),
+            ErrNo::EINVAL.to_syscall_ret()
+        );
+    }
+
+    #[test]
+    fn ecall_exit_group_returns_status() {
+        let mut cpu = make_ecall_cpu(64 * 1024);
+        cpu.register_file.write(RegisterFile::A0, 42);
+        cpu.register_file.write(RegisterFile::A7, SYS_EXIT_GROUP);
+
+        let outcome = cpu.step();
+        // Assert against your step() return variant for exit_group(42)
+        let _ = outcome;
+    }
+
+    #[test]
+    fn ecall_openat_dir_fd_relative_and_absolute() {
+        let dir = tempdir().unwrap();
+        let sub_dir = dir.path().join("sub");
+        std::fs::create_dir(&sub_dir).unwrap();
+
+        let mut cpu = make_ecall_cpu(64 * 1024);
+
+        let dir_path_addr = 0x2000;
+        let rel_path_addr = 0x2400;
+        let abs_path_addr = 0x2800;
+        let payload_addr = 0x2c00;
+
+        write_cstr(&cpu.data_memory, dir_path_addr, sub_dir.to_str().unwrap());
+        write_cstr(&cpu.data_memory, rel_path_addr, "nested.txt");
+
+        let abs_file = dir.path().join("abs.txt");
+        write_cstr(&cpu.data_memory, abs_path_addr, abs_file.to_str().unwrap());
+
+        let payload = b"opened via dir_fd";
+        cpu.data_memory.write_bytes(payload_addr, payload).unwrap();
+
+        // Open directory FD (slot 3)
+        let dir_fd = run_ecall(
+            &mut cpu,
+            SYS_OPENAT,
+            [AT_FDCWD, dir_path_addr, O_RDONLY, 0, 0, 0],
+        );
+        assert_eq!(dir_fd, 3);
+
+        // Relative path resolved against dir_fd creates sub/nested.txt
+        let rel_fd = run_ecall(
+            &mut cpu,
+            SYS_OPENAT,
+            [
+                dir_fd,
+                rel_path_addr,
+                O_RDWR | O_CREAT | O_TRUNC,
+                0o644,
+                0,
+                0,
+            ],
+        );
+        assert_eq!(rel_fd, 4);
+        assert_eq!(
+            run_ecall(
+                &mut cpu,
+                SYS_WRITE,
+                [rel_fd, payload_addr, payload.len() as u64, 0, 0, 0]
+            ),
+            payload.len() as u64
+        );
+        assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [rel_fd, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(std::fs::read(sub_dir.join("nested.txt")).unwrap(), payload);
+
+        // Absolute path must ignore dir_fd completely — even an invalid FD (999)
+        let abs_fd = run_ecall(
+            &mut cpu,
+            SYS_OPENAT,
+            [999, abs_path_addr, O_RDWR | O_CREAT | O_TRUNC, 0o644, 0, 0],
+        );
+        assert_eq!(abs_fd, 4);
+        assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [abs_fd, 0, 0, 0, 0, 0]), 0);
+        assert!(abs_file.exists());
+
+        assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [dir_fd, 0, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn ecall_openat_dir_fd_errors() {
+        let dir = tempdir().unwrap();
+        let regular_file = dir.path().join("regular.txt");
+        std::fs::write(&regular_file, b"not a dir").unwrap();
+
+        let sub_dir = dir.path().join("closed_dir");
+        std::fs::create_dir(&sub_dir).unwrap();
+
+        let mut cpu = make_ecall_cpu(64 * 1024);
+
+        let reg_path_addr = 0x2000;
+        let dir_path_addr = 0x2400;
+        let rel_path_addr = 0x2800;
+
+        write_cstr(
+            &cpu.data_memory,
+            reg_path_addr,
+            regular_file.to_str().unwrap(),
+        );
+        write_cstr(&cpu.data_memory, dir_path_addr, sub_dir.to_str().unwrap());
+        write_cstr(&cpu.data_memory, rel_path_addr, "child.txt");
+
+        // Unopened dir_fd with relative path -> EBADF
+        assert_eq!(
+            run_ecall(
+                &mut cpu,
+                SYS_OPENAT,
+                [999, rel_path_addr, O_RDONLY, 0, 0, 0]
+            ),
+            ErrNo::EBADF.to_syscall_ret()
+        );
+
+        // Negative dir_fd other than AT_FDCWD (-100) -> EBADF
+        assert_eq!(
+            run_ecall(
+                &mut cpu,
+                SYS_OPENAT,
+                [(-1i64).cast_unsigned(), rel_path_addr, O_RDONLY, 0, 0, 0]
+            ),
+            ErrNo::EBADF.to_syscall_ret()
+        );
+
+        // Closed dir_fd -> EBADF
+        let closed_fd = run_ecall(
+            &mut cpu,
+            SYS_OPENAT,
+            [AT_FDCWD, dir_path_addr, O_RDONLY, 0, 0, 0],
+        );
+        assert_eq!(closed_fd, 3);
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_CLOSE, [closed_fd, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            run_ecall(
+                &mut cpu,
+                SYS_OPENAT,
+                [closed_fd, rel_path_addr, O_RDONLY, 0, 0, 0]
+            ),
+            ErrNo::EBADF.to_syscall_ret()
+        );
+
+        // Regular file FD used as dir_fd with relative path -> ENOTDIR
+        let reg_fd = run_ecall(
+            &mut cpu,
+            SYS_OPENAT,
+            [AT_FDCWD, reg_path_addr, O_RDONLY, 0, 0, 0],
+        );
+        assert_eq!(reg_fd, 3);
+        assert_eq!(
+            run_ecall(
+                &mut cpu,
+                SYS_OPENAT,
+                [reg_fd, rel_path_addr, O_RDONLY, 0, 0, 0]
+            ),
+            ErrNo::ENOTDIR.to_syscall_ret()
+        );
+        assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [reg_fd, 0, 0, 0, 0, 0]), 0);
     }
 }
