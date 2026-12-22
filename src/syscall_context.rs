@@ -28,7 +28,7 @@ impl ErrNo {
     pub const ENOTTY: Self = Self(25);
     pub const ESPIPE: Self = Self(29);
     pub const EPIPE: Self = Self(32);
-    pub const ENAMETOOLONG: Self = Self(33);
+    pub const ENAMETOOLONG: Self = Self(36);
     pub const ENOSYS: Self = Self(38);
 
     pub const fn to_syscall_ret(self) -> u64 {
@@ -49,6 +49,7 @@ impl From<ErrorKind> for ErrNo {
             ErrorKind::InvalidInput => Self::EINVAL,
             ErrorKind::NotSeekable => Self::ESPIPE,
             ErrorKind::BrokenPipe => Self::EPIPE,
+            ErrorKind::InvalidFilename => Self::ENAMETOOLONG,
             ErrorKind::Unsupported => Self::ENOSYS,
             _ => Self::EIO,
         }
@@ -161,10 +162,14 @@ impl SyscallContext {
     pub fn read(&mut self, fd: Fd, buffer: &mut [u8]) -> Result<u64, ErrNo> {
         match self.get_file_mut(fd)? {
             GuestFile::StdIn => {
-                let mut stdin = std::io::stdin();
-                let res = stdin.read(buffer).map_err(|e| e.kind())?;
+                if buffer.is_empty() {
+                    Ok(0)
+                } else {
+                    let mut stdin = std::io::stdin();
+                    let res = stdin.read(buffer).map_err(|e| e.kind())?;
 
-                Ok(res as _)
+                    Ok(res as _)
+                }
             }
             GuestFile::StdOut => Err(ErrNo::EBADF),
             GuestFile::StdErr => Err(ErrNo::EBADF),
@@ -226,11 +231,7 @@ impl SyscallContext {
         match self.get_file(fd) {
             Ok(GuestFile::StdIn) => false,
             Ok(GuestFile::StdOut) | Ok(GuestFile::StdErr) => true,
-            Ok(GuestFile::File {
-                file: _,
-                mode,
-                path: _,
-            }) => mode.can_write(),
+            Ok(GuestFile::File { mode, .. }) => mode.can_write(),
             Err(_) => false,
         }
     }
@@ -538,5 +539,43 @@ mod test {
         for bad in [dir_fd, -1, 999, MAX_FILES as Fd] {
             assert_eq!(ctx.dir_path(bad), Err(ErrNo::EBADF));
         }
+    }
+
+    #[test]
+    fn errno_enametoolong_and_zero_len_stdin() {
+        assert_eq!(
+            ErrNo::ENAMETOOLONG.to_syscall_ret(),
+            (-36i64).cast_unsigned()
+        );
+        assert_eq!(ErrNo::from(ErrorKind::InvalidFilename), ErrNo::ENAMETOOLONG);
+
+        let mut ctx = SyscallContext::new();
+        // Zero-length read on stdin must return Ok(0) immediately without blocking
+        assert_eq!(ctx.read(0, &mut []), Ok(0));
+        // Still rejects invalid / non-readable FDs even for length 0
+        assert_eq!(ctx.read(1, &mut []), Err(ErrNo::EBADF));
+        assert_eq!(ctx.read(-1, &mut []), Err(ErrNo::EBADF));
+    }
+
+    #[test]
+    fn directory_read_empty_path_and_seek_overflow() {
+        let dir = tempdir().unwrap();
+        let reg = dir.path().join("f.txt");
+        std::fs::write(&reg, b"abc").unwrap();
+        let mut ctx = SyscallContext::new();
+
+        // Empty path -> ENOENT (matches Linux open(2))
+        assert_eq!(
+            ctx.open("", ro_opts(), FileMode::ReadOnly),
+            Err(ErrNo::ENOENT)
+        );
+
+        // Reading from a directory FD -> EISDIR
+        let dir_fd = ctx.open(dir.path(), ro_opts(), FileMode::ReadOnly).unwrap();
+        assert_eq!(ctx.read(dir_fd, &mut [0u8; 8]), Err(ErrNo::EISDIR));
+
+        // Seeking past i64::MAX (off_t range) -> EINVAL
+        let fd = ctx.open(&reg, ro_opts(), FileMode::ReadOnly).unwrap();
+        assert_eq!(ctx.seek(fd, SeekFrom::Start(u64::MAX)), Err(ErrNo::EINVAL));
     }
 }
