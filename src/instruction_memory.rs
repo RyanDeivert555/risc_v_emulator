@@ -575,6 +575,16 @@ fn unsupported(instr: u32) -> ! {
     )
 }
 
+#[cold]
+fn unsupported_compressed(instr: u16) -> ! {
+    unimplemented!(
+        "unsupported compressed instruction 0x{:04x} (f3=0x{:x}, op=0b{:02b})",
+        instr,
+        compressed_f3(instr),
+        compressed_op(instr),
+    )
+}
+
 fn float_size(instr: u32, f7: u8) -> FloatSize {
     match f7 & 0b11 {
         0 => FloatSize::Single,
@@ -928,15 +938,14 @@ impl Instruction {
 
     fn decode_csr(instr: u32, f3: u8) -> Self {
         let rs1 = rs1(instr);
-        let imm = rs1 & 0x1f;
 
         match f3 {
             0x1 => Self::csr(instr, CsrSource::Register(rs1), CsrOp::Write),
             0x2 => Self::csr(instr, CsrSource::Register(rs1), CsrOp::Set),
             0x3 => Self::csr(instr, CsrSource::Register(rs1), CsrOp::Clear),
-            0x5 => Self::csr(instr, CsrSource::Imm(imm), CsrOp::Write),
-            0x6 => Self::csr(instr, CsrSource::Imm(imm), CsrOp::Set),
-            0x7 => Self::csr(instr, CsrSource::Imm(imm), CsrOp::Clear),
+            0x5 => Self::csr(instr, CsrSource::Imm(rs1), CsrOp::Write),
+            0x6 => Self::csr(instr, CsrSource::Imm(rs1), CsrOp::Set),
+            0x7 => Self::csr(instr, CsrSource::Imm(rs1), CsrOp::Clear),
             _ => unsupported(instr),
         }
     }
@@ -952,10 +961,20 @@ impl Instruction {
     }
 
     fn i_type(instruction: u32, op: AluOp, width: WordSize) -> Self {
+        let imm = match (op, width) {
+            (AluOp::Sll | AluOp::Srl | AluOp::Sra, WordSize::Double) => {
+                bits(instruction, 20, 26) as i64
+            }
+            (AluOp::Sll | AluOp::Srl | AluOp::Sra, WordSize::Single) => {
+                bits(instruction, 20, 25) as i64
+            }
+            _ => i_type_imm(instruction),
+        };
+
         Self::AluIType {
             rd: rd(instruction),
             rs1: rs1(instruction),
-            imm: i_type_imm(instruction),
+            imm,
             op,
             width,
         }
@@ -1082,7 +1101,7 @@ impl Instruction {
             0 => Self::compressed_quadrant0(instr),
             1 => Self::compressed_quadrant1(instr),
             2 => Self::compressed_quadrant2(instr),
-            _ => unreachable!(),
+            _ => unsupported_compressed(instr),
         }
     }
 
@@ -1136,7 +1155,7 @@ impl Instruction {
                     rs1: compressed_rd_rs1_prime(instr),
                     imm,
                     size: DataSize::DoubleWord,
-                    extend: SignExtend::Msb,
+                    extend: SignExtend::Zero,
                 }
             }
             0x5 => {
@@ -1169,7 +1188,7 @@ impl Instruction {
                     size: DataSize::DoubleWord,
                 }
             }
-            _ => unsupported(instr as _),
+            _ => unreachable!(),
         }
     }
 
@@ -1329,7 +1348,7 @@ impl Instruction {
                             op: AluOp::Add,
                             width: WordSize::Single,
                         },
-                        _ => unsupported(instr as _),
+                        _ => unsupported_compressed(instr),
                     },
                     _ => unreachable!(),
                 }
@@ -1407,34 +1426,30 @@ impl Instruction {
                         rs1: 2,
                         imm: cldsp_imm(instr),
                         size: DataSize::DoubleWord,
-                        extend: SignExtend::Msb,
+                        extend: SignExtend::Zero,
                     }
                 }
             }
-            0x4 => {
-                let rs2 = compressed_rs2(instr);
-
-                match (compressed_bit12(instr), rd, rs2) {
-                    (false, 0, 0) => Self::Illegal(illegal),
-                    (false, rs1, 0) => Self::Jalr { rd: 0, rs1, imm: 0 },
-                    (false, rd, rs2) => Self::AluRType {
-                        rd,
-                        rs1: 0,
-                        rs2,
-                        op: AluOp::Add,
-                        width: WordSize::Double,
-                    },
-                    (true, 0, 0) => Self::EBreak,
-                    (true, rs1, 0) => Self::Jalr { rd: 1, rs1, imm: 0 },
-                    (true, rd, rs2) => Self::AluRType {
-                        rd,
-                        rs1: rd,
-                        rs2,
-                        op: AluOp::Add,
-                        width: WordSize::Double,
-                    },
-                }
-            }
+            0x4 => match (compressed_bit12(instr), rd, rs2) {
+                (false, 0, 0) => Self::Illegal(illegal),
+                (false, rs1, 0) => Self::Jalr { rd: 0, rs1, imm: 0 },
+                (false, rd, rs2) => Self::AluRType {
+                    rd,
+                    rs1: 0,
+                    rs2,
+                    op: AluOp::Add,
+                    width: WordSize::Double,
+                },
+                (true, 0, 0) => Self::EBreak,
+                (true, rs1, 0) => Self::Jalr { rd: 1, rs1, imm: 0 },
+                (true, rd, rs2) => Self::AluRType {
+                    rd,
+                    rs1: rd,
+                    rs2,
+                    op: AluOp::Add,
+                    width: WordSize::Double,
+                },
+            },
             0x5 => Self::FpuStore {
                 rs1: 2,
                 rs2,
@@ -1600,8 +1615,6 @@ impl InstructionMemory {
 mod test {
     use super::*;
 
-    // https://luplab.gitlab.io/rvcodecjs/#q=ld&abi=false&isa=AUTO
-
     fn decode32(raw: u32) -> Instruction {
         Instruction::from_u32(raw)
     }
@@ -1610,27 +1623,44 @@ mod test {
         Instruction::from_u16(raw)
     }
 
+    fn halfwords_to_bytes(halfwords: &[u16]) -> Vec<u8> {
+        halfwords.iter().flat_map(|h| h.to_le_bytes()).collect()
+    }
+
+    fn make_segment(base: u64, halfwords: &[u16]) -> CodeSegment {
+        CodeSegment::from_bytes(&halfwords_to_bytes(halfwords), base)
+            .expect("valid test code segment")
+    }
+
+    fn make_mem(base: u64, halfwords: &[u16]) -> InstructionMemory {
+        InstructionMemory::from_bytes(&halfwords_to_bytes(halfwords), base)
+            .expect("valid test instruction memory")
+    }
+
+    // --- RV64IM ---
+
     #[test]
-    fn decode_r_type_all() {
-        let cases = [
-            (0x007302b3, AluOp::Add, WordSize::Double),
-            (0x407302b3, AluOp::Sub, WordSize::Double),
-            (0x007342b3, AluOp::Xor, WordSize::Double),
-            (0x007362b3, AluOp::Or, WordSize::Double),
-            (0x007372b3, AluOp::And, WordSize::Double),
-            (0x007312b3, AluOp::Sll, WordSize::Double),
-            (0x007352b3, AluOp::Srl, WordSize::Double),
-            (0x407352b3, AluOp::Sra, WordSize::Double),
-            (0x007322b3, AluOp::Slt, WordSize::Double),
-            (0x007332b3, AluOp::Sltu, WordSize::Double),
-            (0x007302bb, AluOp::Add, WordSize::Single),
-            (0x407302bb, AluOp::Sub, WordSize::Single),
-            (0x007312bb, AluOp::Sll, WordSize::Single),
-            (0x007352bb, AluOp::Srl, WordSize::Single),
-            (0x407352bb, AluOp::Sra, WordSize::Single),
+    fn decode_r_type_base_and_m_extension() {
+        // RV64I (rd=5, rs1=6, rs2=7)
+        let base_cases = [
+            (0x0073_02b3, AluOp::Add, WordSize::Double),
+            (0x4073_02b3, AluOp::Sub, WordSize::Double),
+            (0x0073_42b3, AluOp::Xor, WordSize::Double),
+            (0x0073_62b3, AluOp::Or, WordSize::Double),
+            (0x0073_72b3, AluOp::And, WordSize::Double),
+            (0x0073_12b3, AluOp::Sll, WordSize::Double),
+            (0x0073_52b3, AluOp::Srl, WordSize::Double),
+            (0x4073_52b3, AluOp::Sra, WordSize::Double),
+            (0x0073_22b3, AluOp::Slt, WordSize::Double),
+            (0x0073_32b3, AluOp::Sltu, WordSize::Double),
+            (0x0073_02bb, AluOp::Add, WordSize::Single),
+            (0x4073_02bb, AluOp::Sub, WordSize::Single),
+            (0x0073_12bb, AluOp::Sll, WordSize::Single),
+            (0x0073_52bb, AluOp::Srl, WordSize::Single),
+            (0x4073_52bb, AluOp::Sra, WordSize::Single),
         ];
 
-        for (raw, op, width) in cases {
+        for (raw, op, width) in base_cases {
             assert_eq!(
                 decode32(raw),
                 Instruction::AluRType {
@@ -1642,94 +1672,80 @@ mod test {
                 }
             );
         }
+
+        // RV64M (rd=1, rs1=2, rs2=3)
+        let m_cases = [
+            (0x0231_00b3, AluOp::Mul, WordSize::Double),
+            (0x0231_10b3, AluOp::MulHigh, WordSize::Double),
+            (0x0231_20b3, AluOp::MulHighSignedU, WordSize::Double),
+            (0x0231_30b3, AluOp::MulHighU, WordSize::Double),
+            (0x0231_40b3, AluOp::Div, WordSize::Double),
+            (0x0231_50b3, AluOp::DivU, WordSize::Double),
+            (0x0231_60b3, AluOp::Rem, WordSize::Double),
+            (0x0231_70b3, AluOp::RemU, WordSize::Double),
+            (0x0231_00bb, AluOp::Mul, WordSize::Single),
+            (0x0231_40bb, AluOp::Div, WordSize::Single),
+            (0x0231_50bb, AluOp::DivU, WordSize::Single),
+            (0x0231_60bb, AluOp::Rem, WordSize::Single),
+            (0x0231_70bb, AluOp::RemU, WordSize::Single),
+        ];
+
+        for (raw, op, width) in m_cases {
+            assert_eq!(
+                decode32(raw),
+                Instruction::AluRType {
+                    rd: 1,
+                    rs1: 2,
+                    rs2: 3,
+                    op,
+                    width,
+                }
+            );
+        }
     }
 
     #[test]
-    fn decode_i_type_and_shifts() {
-        assert_eq!(
-            decode32(0x80010093), // addi x1, x2, -2048
-            Instruction::AluIType {
-                rd: 1,
-                rs1: 2,
-                imm: -2048,
-                op: AluOp::Add,
-                width: WordSize::Double,
-            }
-        );
+    fn decode_i_type_all_and_shifts() {
+        let cases = [
+            (0x8001_0093, -2048, AluOp::Add, WordSize::Double), // addi  x1, x2, -2048
+            (0xfff1_2093, -1, AluOp::Slt, WordSize::Double),    // slti  x1, x2, -1
+            (0xfff1_3093, -1, AluOp::Sltu, WordSize::Double),   // sltiu x1, x2, -1
+            (0xfff1_4093, -1, AluOp::Xor, WordSize::Double),    // xori  x1, x2, -1
+            (0xfff1_6093, -1, AluOp::Or, WordSize::Double),     // ori   x1, x2, -1
+            (0xfff1_7093, -1, AluOp::And, WordSize::Double),    // andi  x1, x2, -1
+            (0x03f1_1093, 63, AluOp::Sll, WordSize::Double),    // slli  x1, x2, 63
+            (0x03f1_5093, 63, AluOp::Srl, WordSize::Double),    // srli  x1, x2, 63
+            (0x43f1_5093, 63, AluOp::Sra, WordSize::Double),    // srai  x1, x2, 63
+            (0x8001_009b, -2048, AluOp::Add, WordSize::Single), // addiw x1, x2, -2048
+            (0x01f1_109b, 31, AluOp::Sll, WordSize::Single),    // slliw x1, x2, 31
+            (0x01f1_509b, 31, AluOp::Srl, WordSize::Single),    // srliw x1, x2, 31
+            (0x41f1_509b, 31, AluOp::Sra, WordSize::Single),    // sraiw x1, x2, 31
+        ];
 
-        assert_eq!(
-            decode32(0x03f11093), // slli x1, x2, 63
-            Instruction::AluIType {
-                rd: 1,
-                rs1: 2,
-                imm: 63,
-                op: AluOp::Sll,
-                width: WordSize::Double,
-            }
-        );
-        assert_eq!(
-            decode32(0x03f15093), // srli x1, x2, 63
-            Instruction::AluIType {
-                rd: 1,
-                rs1: 2,
-                imm: 63,
-                op: AluOp::Srl,
-                width: WordSize::Double,
-            }
-        );
-        assert_eq!(
-            decode32(0x43f15093), // srai x1, x2, 63
-            Instruction::AluIType {
-                rd: 1,
-                rs1: 2,
-                imm: 0x43f,
-                op: AluOp::Sra,
-                width: WordSize::Double,
-            }
-        );
-
-        assert_eq!(
-            decode32(0x01f1109b), // slliw x1, x2, 31
-            Instruction::AluIType {
-                rd: 1,
-                rs1: 2,
-                imm: 31,
-                op: AluOp::Sll,
-                width: WordSize::Single,
-            }
-        );
-        assert_eq!(
-            decode32(0x01f1509b), // srliw x1, x2, 31
-            Instruction::AluIType {
-                rd: 1,
-                rs1: 2,
-                imm: 31,
-                op: AluOp::Srl,
-                width: WordSize::Single,
-            }
-        );
-        assert_eq!(
-            decode32(0x41f1509b), // sraiw x1, x2, 31
-            Instruction::AluIType {
-                rd: 1,
-                rs1: 2,
-                imm: 0x41f,
-                op: AluOp::Sra,
-                width: WordSize::Single,
-            }
-        );
+        for (raw, imm, op, width) in cases {
+            assert_eq!(
+                decode32(raw),
+                Instruction::AluIType {
+                    rd: 1,
+                    rs1: 2,
+                    imm,
+                    op,
+                    width,
+                }
+            );
+        }
     }
 
     #[test]
     fn decode_loads_and_stores() {
         let loads = [
-            (0xffc10083, DataSize::Byte, SignExtend::Msb),
-            (0xffc11083, DataSize::HalfWord, SignExtend::Msb),
-            (0xffc12083, DataSize::Word, SignExtend::Msb),
-            (0xffc13083, DataSize::DoubleWord, SignExtend::Zero),
-            (0xffc14083, DataSize::Byte, SignExtend::Zero),
-            (0xffc15083, DataSize::HalfWord, SignExtend::Zero),
-            (0xffc16083, DataSize::Word, SignExtend::Zero),
+            (0xffc1_0083, DataSize::Byte, SignExtend::Msb),
+            (0xffc1_1083, DataSize::HalfWord, SignExtend::Msb),
+            (0xffc1_2083, DataSize::Word, SignExtend::Msb),
+            (0xffc1_3083, DataSize::DoubleWord, SignExtend::Zero),
+            (0xffc1_4083, DataSize::Byte, SignExtend::Zero),
+            (0xffc1_5083, DataSize::HalfWord, SignExtend::Zero),
+            (0xffc1_6083, DataSize::Word, SignExtend::Zero),
         ];
 
         for (raw, size, extend) in loads {
@@ -1746,9 +1762,10 @@ mod test {
         }
 
         let stores = [
-            (0xfe220823, DataSize::Byte),
-            (0xfe221823, DataSize::HalfWord),
-            (0xfe223823, DataSize::DoubleWord),
+            (0xfe22_0823, DataSize::Byte),
+            (0xfe22_1823, DataSize::HalfWord),
+            (0xfe22_2823, DataSize::Word),
+            (0xfe22_3823, DataSize::DoubleWord),
         ];
 
         for (raw, size) in stores {
@@ -1767,12 +1784,12 @@ mod test {
     #[test]
     fn decode_branches_and_jumps() {
         let branches = [
-            (0xfe208ce3, -8, Condition::Eq),
-            (0x00209863, 16, Condition::Ne),
-            (0x8020c063, -4096, Condition::Lt),
-            (0x7e20dfe3, 4094, Condition::Ge),
-            (0xfe20ece3, -8, Condition::Ltu),
-            (0x0020f463, 8, Condition::Geu),
+            (0xfe20_8ce3, -8, Condition::Eq),
+            (0x0020_9863, 16, Condition::Ne),
+            (0x8020_c063, -4096, Condition::Lt),
+            (0x7e20_dfe3, 4094, Condition::Ge),
+            (0xfe20_ece3, -8, Condition::Ltu),
+            (0x0020_f463, 8, Condition::Geu),
         ];
 
         for (raw, imm, cond) in branches {
@@ -1788,22 +1805,21 @@ mod test {
         }
 
         assert_eq!(
-            decode32(0x800000ef),
+            decode32(0x8000_00ef),
             Instruction::Jal {
                 rd: 1,
                 imm: -1_048_576,
             }
         );
         assert_eq!(
-            decode32(0x7ffff0ef),
+            decode32(0x7fff_f0ef),
             Instruction::Jal {
                 rd: 1,
                 imm: 1_048_574,
             }
         );
-
         assert_eq!(
-            decode32(0xff4100e7),
+            decode32(0xff41_00e7),
             Instruction::Jalr {
                 rd: 1,
                 rs1: 2,
@@ -1813,53 +1829,146 @@ mod test {
     }
 
     #[test]
-    fn decode_upper_and_system() {
+    fn decode_upper_system_and_csr() {
         assert_eq!(
-            decode32(0x800000b7),
+            decode32(0x8000_00b7),
             Instruction::Lui {
                 rd: 1,
                 imm: -0x8000_0000,
             }
         );
         assert_eq!(
-            decode32(0x12345097),
+            decode32(0x1234_5097),
             Instruction::Auipc {
                 rd: 1,
                 imm: 0x1234_5000,
             }
         );
+        assert_eq!(decode32(0x0000_000f), Instruction::Fence);
+        assert_eq!(decode32(0x0000_100f), Instruction::Fence);
+        assert_eq!(decode32(0x0000_0073), Instruction::ECall);
+        assert_eq!(decode32(0x0010_0073), Instruction::EBreak);
 
-        assert_eq!(decode32(0x0000000f), Instruction::Fence);
-        assert_eq!(decode32(0x0000100f), Instruction::Fence);
-        assert_eq!(decode32(0x00000073), Instruction::ECall);
-        assert_eq!(decode32(0x00100073), Instruction::EBreak);
+        // CSR 0xc01 (bit 11 set) and uimm = 31 (bit 4 set) verify zero-extension of both fields
+        let csr_cases = [
+            (0xc014_9273, CsrSource::Register(9), CsrOp::Write), // csrrw  x4, time, x9
+            (0xc014_a273, CsrSource::Register(9), CsrOp::Set),   // csrrs  x4, time, x9
+            (0xc014_b273, CsrSource::Register(9), CsrOp::Clear), // csrrc  x4, time, x9
+            (0xc01f_d273, CsrSource::Imm(31), CsrOp::Write),     // csrrwi x4, time, 31
+            (0xc01f_e273, CsrSource::Imm(31), CsrOp::Set),       // csrrsi x4, time, 31
+            (0xc01f_f273, CsrSource::Imm(31), CsrOp::Clear),     // csrrci x4, time, 31
+        ];
+
+        for (raw, source, op) in csr_cases {
+            assert_eq!(
+                decode32(raw),
+                Instruction::Csr {
+                    rd: 4,
+                    source,
+                    csr: 0xc01,
+                    op,
+                }
+            );
+        }
+    }
+
+    // --- RV64FD ---
+
+    #[test]
+    fn decode_fpu_loads_and_stores() {
+        let loads = [
+            (0x2003_2287, 5, 6, 512, FloatSize::Single), // flw f5, 512(x6)
+            (0x2003_3287, 5, 6, 512, FloatSize::Double), // fld f5, 512(x6)
+            (0x0105_2107, 2, 10, 16, FloatSize::Single), // flw f2, 16(x10)
+            (0xfc00_bf87, 31, 1, -64, FloatSize::Double), // fld f31, -64(x1)
+        ];
+
+        for (raw, rd, rs1, imm, width) in loads {
+            assert_eq!(
+                decode32(raw),
+                Instruction::FpuLoad {
+                    rd,
+                    rs1,
+                    imm,
+                    width,
+                }
+            );
+        }
+
+        let stores = [
+            (0x2053_2027, 6, 5, 512, FloatSize::Single), // fsw f5, 512(x6)
+            (0x2053_3027, 6, 5, 512, FloatSize::Double), // fsd f5, 512(x6)
+            (0x0054_2c27, 8, 5, 24, FloatSize::Single),  // fsw f5, 24(x8)
+            (0xf8e1_3027, 2, 14, -128, FloatSize::Double), // fsd f14, -128(x2)
+        ];
+
+        for (raw, rs1, rs2, imm, width) in stores {
+            assert_eq!(
+                decode32(raw),
+                Instruction::FpuStore {
+                    rs1,
+                    rs2,
+                    imm,
+                    width,
+                }
+            );
+        }
     }
 
     #[test]
-    fn decode_m_extension() {
+    fn decode_fpu_fused_all() {
         let cases = [
-            (0x023100b3, AluOp::Mul, WordSize::Double),
-            (0x023110b3, AluOp::MulHigh, WordSize::Double),
-            (0x023120b3, AluOp::MulHighSignedU, WordSize::Double),
-            (0x023130b3, AluOp::MulHighU, WordSize::Double),
-            (0x023140b3, AluOp::Div, WordSize::Double),
-            (0x023150b3, AluOp::DivU, WordSize::Double),
-            (0x023160b3, AluOp::Rem, WordSize::Double),
-            (0x023170b3, AluOp::RemU, WordSize::Double),
-            (0x023100bb, AluOp::Mul, WordSize::Single),
-            (0x023140bb, AluOp::Div, WordSize::Single),
-            (0x023150bb, AluOp::DivU, WordSize::Single),
-            (0x023160bb, AluOp::Rem, WordSize::Single),
-            (0x023170bb, AluOp::RemU, WordSize::Single),
+            (
+                0x2031_00c3, // fmadd.s f1, f2, f3, f4, rne
+                1,
+                2,
+                3,
+                4,
+                RoundingMode::Near,
+                FusedOp::Add,
+                FloatSize::Single,
+            ),
+            (
+                0x6ac5_9547, // fmsub.d f10, f11, f12, f13, rtz
+                10,
+                11,
+                12,
+                13,
+                RoundingMode::Zero,
+                FusedOp::Sub,
+                FloatSize::Double,
+            ),
+            (
+                0x4073_72cb, // fnmsub.s f5, f6, f7, f8, dyn
+                5,
+                6,
+                7,
+                8,
+                RoundingMode::Dyn,
+                FusedOp::NegateSub,
+                FloatSize::Single,
+            ),
+            (
+                0xbb6a_aa4f, // fnmadd.d f20, f21, f22, f23, rdn
+                20,
+                21,
+                22,
+                23,
+                RoundingMode::Down,
+                FusedOp::NegateAdd,
+                FloatSize::Double,
+            ),
         ];
 
-        for (raw, op, width) in cases {
+        for (raw, rd, rs1, rs2, rs3, rm, op, width) in cases {
             assert_eq!(
                 decode32(raw),
-                Instruction::AluRType {
-                    rd: 1,
-                    rs1: 2,
-                    rs2: 3,
+                Instruction::FpuFused {
+                    rd,
+                    rs1,
+                    rs2,
+                    rs3,
+                    rm,
                     op,
                     width,
                 }
@@ -1868,119 +1977,59 @@ mod test {
     }
 
     #[test]
-    fn decode_fpu_loads_and_stores() {
-        let loads = [
-            (0x20032287, FloatSize::Single),
-            (0x20033287, FloatSize::Double),
-        ];
-
-        for (raw, width) in loads {
+    fn decode_op_fp_all() {
+        // Arithmetic
+        for (raw, rm, op, width) in [
+            (
+                0x0052_01d3,
+                RoundingMode::Near,
+                FpuArithmeticOp::Add,
+                FloatSize::Single,
+            ), // fadd.s f3, f4, f5, rne
+            (
+                0x0a52_11d3,
+                RoundingMode::Zero,
+                FpuArithmeticOp::Sub,
+                FloatSize::Double,
+            ), // fsub.d f3, f4, f5, rtz
+            (
+                0x1052_21d3,
+                RoundingMode::Down,
+                FpuArithmeticOp::Mul,
+                FloatSize::Single,
+            ), // fmul.s f3, f4, f5, rdn
+            (
+                0x1a52_31d3,
+                RoundingMode::Up,
+                FpuArithmeticOp::Div,
+                FloatSize::Double,
+            ), // fdiv.d f3, f4, f5, rup
+        ] {
             assert_eq!(
                 decode32(raw),
-                Instruction::FpuLoad {
-                    rd: 5,
-                    rs1: 6,
-                    imm: 512,
-                    width,
-                }
-            );
-        }
-
-        let stores = [
-            (0x20532027, FloatSize::Single),
-            (0x20533027, FloatSize::Double),
-        ];
-
-        for (raw, width) in stores {
-            assert_eq!(
-                decode32(raw),
-                Instruction::FpuStore {
-                    rs1: 6,
+                Instruction::FpuArithmetic {
+                    rd: 3,
+                    rs1: 4,
                     rs2: 5,
-                    imm: 512,
+                    rm,
+                    op,
                     width,
                 }
             );
         }
-    }
 
-    #[test]
-    fn test_float_type_r4_fused_instructions() {
-        // fmadd.s f1, f2, f3, f4 (rm = RNE = 0b000)
+        // Sqrt
         assert_eq!(
-            decode32(0x2031_00c3),
-            Instruction::FpuFused {
-                rd: 1,
-                rs1: 2,
-                rs2: 3,
-                rs3: 4,
-                rm: RoundingMode::Near,
-                op: FusedOp::Add,
+            decode32(0x5805_34d3), // fsqrt.s f9, f10, rup
+            Instruction::Sqrt {
+                rd: 9,
+                rs1: 10,
+                rm: RoundingMode::Up,
                 width: FloatSize::Single,
             }
         );
-
-        // fmsub.d f10, f11, f12, f13 (rm = RTZ = 0b001)
         assert_eq!(
-            decode32(0x6ac5_9547),
-            Instruction::FpuFused {
-                rd: 10,
-                rs1: 11,
-                rs2: 12,
-                rs3: 13,
-                rm: RoundingMode::Zero,
-                op: FusedOp::Sub,
-                width: FloatSize::Double,
-            }
-        );
-
-        // fnmsub.s f5, f6, f7, f8 (rm = DYN = 0b111)
-        assert_eq!(
-            decode32(0x4073_72cb),
-            Instruction::FpuFused {
-                rd: 5,
-                rs1: 6,
-                rs2: 7,
-                rs3: 8,
-                rm: RoundingMode::Dyn,
-                op: FusedOp::NegateSub,
-                width: FloatSize::Single,
-            }
-        );
-
-        // fnmadd.d f20, f21, f22, f23 (rm = RDN = 0b010)
-        assert_eq!(
-            decode32(0xbb6a_aa4f),
-            Instruction::FpuFused {
-                rd: 20,
-                rs1: 21,
-                rs2: 22,
-                rs3: 23,
-                rm: RoundingMode::Down,
-                op: FusedOp::NegateAdd,
-                width: FloatSize::Double,
-            }
-        );
-    }
-
-    #[test]
-    fn float_type_non_fused_has_none_rs3() {
-        // fadd.s f3, f4, f5 (rm = RNE = 0b000)
-        assert_eq!(
-            decode32(0x0052_01d3),
-            Instruction::FpuArithmetic {
-                rd: 3,
-                rs1: 4,
-                rs2: 5,
-                rm: RoundingMode::Near,
-                op: FpuArithmeticOp::Add,
-                width: FloatSize::Single,
-            }
-        );
-
-        // fsqrt.d f9, f10 (rm = RUP = 0b011)
-        assert_eq!(
-            decode32(0x5a05_34d3),
+            decode32(0x5a05_34d3), // fsqrt.d f9, f10, rup
             Instruction::Sqrt {
                 rd: 9,
                 rs1: 10,
@@ -1988,68 +2037,226 @@ mod test {
                 width: FloatSize::Double,
             }
         );
-    }
 
-    #[test]
-    fn float_load_positive_and_negative_immediates() {
-        assert_eq!(
-            decode32(0x0105_2107),
-            Instruction::FpuLoad {
-                rd: 2,
-                rs1: 10,
-                imm: 16,
-                width: FloatSize::Single,
-            }
-        );
+        // Sign injection
+        for (raw, op, width) in [
+            (0x2052_01d3, SignInjectionOp::Standard, FloatSize::Single), // fsgnj.s  f3, f4, f5
+            (0x2052_11d3, SignInjectionOp::Negate, FloatSize::Single),   // fsgnjn.s f3, f4, f5
+            (0x2252_21d3, SignInjectionOp::Xor, FloatSize::Double),      // fsgnjx.d f3, f4, f5
+        ] {
+            assert_eq!(
+                decode32(raw),
+                Instruction::SignInjection {
+                    rd: 3,
+                    rs1: 4,
+                    rs2: 5,
+                    op,
+                    width,
+                }
+            );
+        }
 
+        // Min / Max
         assert_eq!(
-            decode32(0xfc00_bf87),
-            Instruction::FpuLoad {
-                rd: 31,
-                rs1: 1,
-                imm: -64,
-                width: FloatSize::Double,
-            }
-        );
-    }
-
-    #[test]
-    fn float_store_positive_and_negative_immediates() {
-        assert_eq!(
-            decode32(0x0054_2c27),
-            Instruction::FpuStore {
-                rs1: 8,
+            decode32(0x2852_01d3), // fmin.s f3, f4, f5
+            Instruction::Min {
+                rd: 3,
+                rs1: 4,
                 rs2: 5,
-                imm: 24,
                 width: FloatSize::Single,
             }
         );
-
         assert_eq!(
-            decode32(0xf8e1_3027),
-            Instruction::FpuStore {
-                rs1: 2,
-                rs2: 14,
-                imm: -128,
+            decode32(0x2a52_11d3), // fmax.d f3, f4, f5
+            Instruction::Max {
+                rd: 3,
+                rs1: 4,
+                rs2: 5,
+                width: FloatSize::Double,
+            }
+        );
+
+        // Cross-precision conversions
+        assert_eq!(
+            decode32(0x4012_01d3), // fcvt.s.d f3, f4, rne
+            Instruction::DoubleToSingle {
+                rd: 3,
+                rs1: 4,
+                rm: RoundingMode::Near,
+            }
+        );
+        assert_eq!(
+            decode32(0x4202_21d3), // fcvt.d.s f3, f4, rdn
+            Instruction::SingleToDouble {
+                rd: 3,
+                rs1: 4,
+                rm: RoundingMode::Down,
+            }
+        );
+
+        // Comparisons
+        for (raw, op, width) in [
+            (0xa052_01d3, FpuCompare::LessThanOrEqual, FloatSize::Single), // fle.s x3, f4, f5
+            (0xa252_11d3, FpuCompare::LessThan, FloatSize::Double),        // flt.d x3, f4, f5
+            (0xa252_21d3, FpuCompare::Equal, FloatSize::Double),           // feq.d x3, f4, f5
+        ] {
+            assert_eq!(
+                decode32(raw),
+                Instruction::FloatCompare {
+                    rd: 3,
+                    rs1: 4,
+                    rs2: 5,
+                    op,
+                    width,
+                }
+            );
+        }
+
+        // Float -> Int conversions
+        for (raw, rm, op, width) in [
+            (
+                0xc002_11d3,
+                RoundingMode::Zero,
+                ToIntOp::Signed,
+                FloatSize::Single,
+            ), // fcvt.w.s  x3, f4, rtz
+            (
+                0xc012_11d3,
+                RoundingMode::Zero,
+                ToIntOp::Unsigned,
+                FloatSize::Single,
+            ), // fcvt.wu.s x3, f4, rtz
+            (
+                0xc222_01d3,
+                RoundingMode::Near,
+                ToIntOp::SignedDouble,
+                FloatSize::Double,
+            ), // fcvt.l.d  x3, f4, rne
+            (
+                0xc232_71d3,
+                RoundingMode::Dyn,
+                ToIntOp::UnsignedDouble,
+                FloatSize::Double,
+            ), // fcvt.lu.d x3, f4, dyn
+        ] {
+            assert_eq!(
+                decode32(raw),
+                Instruction::FloatToInt {
+                    rd: 3,
+                    rs1: 4,
+                    rm,
+                    op,
+                    width,
+                }
+            );
+        }
+
+        // Int -> Float conversions
+        for (raw, rm, op, width) in [
+            (
+                0xd002_01d3,
+                RoundingMode::Near,
+                FromIntOp::Signed,
+                FloatSize::Single,
+            ), // fcvt.s.w  f3, x4, rne
+            (
+                0xd012_11d3,
+                RoundingMode::Zero,
+                FromIntOp::Unsigned,
+                FloatSize::Single,
+            ), // fcvt.s.wu f3, x4, rtz
+            (
+                0xd222_71d3,
+                RoundingMode::Dyn,
+                FromIntOp::SignedDouble,
+                FloatSize::Double,
+            ), // fcvt.d.l  f3, x4, dyn
+            (
+                0xd232_31d3,
+                RoundingMode::Up,
+                FromIntOp::UnsignedDouble,
+                FloatSize::Double,
+            ), // fcvt.d.lu f3, x4, rup
+        ] {
+            assert_eq!(
+                decode32(raw),
+                Instruction::IntToFloat {
+                    rd: 3,
+                    rs1: 4,
+                    rm,
+                    op,
+                    width,
+                }
+            );
+        }
+
+        // Moves & Classify
+        assert_eq!(
+            decode32(0xe002_01d3), // fmv.x.w x3, f4
+            Instruction::MoveFloatToInt {
+                rd: 3,
+                rs1: 4,
+                width: FloatSize::Single,
+            }
+        );
+        assert_eq!(
+            decode32(0xe202_01d3), // fmv.x.d x3, f4
+            Instruction::MoveFloatToInt {
+                rd: 3,
+                rs1: 4,
+                width: FloatSize::Double,
+            }
+        );
+        assert_eq!(
+            decode32(0xe002_11d3), // fclass.s x3, f4
+            Instruction::Class {
+                rd: 3,
+                rs1: 4,
+                width: FloatSize::Single,
+            }
+        );
+        assert_eq!(
+            decode32(0xe202_11d3), // fclass.d x3, f4
+            Instruction::Class {
+                rd: 3,
+                rs1: 4,
+                width: FloatSize::Double,
+            }
+        );
+        assert_eq!(
+            decode32(0xf002_01d3), // fmv.w.x f3, x4
+            Instruction::MoveIntToFloat {
+                rd: 3,
+                rs1: 4,
+                width: FloatSize::Single,
+            }
+        );
+        assert_eq!(
+            decode32(0xf202_01d3), // fmv.d.x f3, x4
+            Instruction::MoveIntToFloat {
+                rd: 3,
+                rs1: 4,
                 width: FloatSize::Double,
             }
         );
     }
 
+    // --- RV64A ---
+
     #[test]
-    fn decode_load_reserved_all() {
-        let cases = [
-            (0x100322af, DataSize::Word, Ordering::Relaxed), // lr.w      x5, (x6)
-            (0x140322af, DataSize::Word, Ordering::Acquire), // lr.w.aq   x5, (x6)
-            (0x120322af, DataSize::Word, Ordering::Release), // lr.w.rl   x5, (x6)
-            (0x160322af, DataSize::Word, Ordering::SeqCst),  // lr.w.aqrl x5, (x6)
-            (0x100332af, DataSize::DoubleWord, Ordering::Relaxed), // lr.d      x5, (x6)
-            (0x140332af, DataSize::DoubleWord, Ordering::Acquire), // lr.d.aq   x5, (x6)
-            (0x120332af, DataSize::DoubleWord, Ordering::Release), // lr.d.rl   x5, (x6)
-            (0x160332af, DataSize::DoubleWord, Ordering::SeqCst), // lr.d.aqrl x5, (x6)
+    fn decode_atomic_lr_sc_and_amo() {
+        let lr_cases = [
+            (0x1003_22af, DataSize::Word, Ordering::Relaxed),
+            (0x1403_22af, DataSize::Word, Ordering::Acquire),
+            (0x1203_22af, DataSize::Word, Ordering::Release),
+            (0x1603_22af, DataSize::Word, Ordering::SeqCst),
+            (0x1003_32af, DataSize::DoubleWord, Ordering::Relaxed),
+            (0x1403_32af, DataSize::DoubleWord, Ordering::Acquire),
+            (0x1203_32af, DataSize::DoubleWord, Ordering::Release),
+            (0x1603_32af, DataSize::DoubleWord, Ordering::SeqCst),
         ];
 
-        for (raw, size, ordering) in cases {
+        for (raw, size, ordering) in lr_cases {
             assert_eq!(
                 decode32(raw),
                 Instruction::LoadReserved {
@@ -2060,22 +2267,19 @@ mod test {
                 }
             );
         }
-    }
 
-    #[test]
-    fn decode_store_conditional_all() {
-        let cases = [
-            (0x187322af, DataSize::Word, Ordering::Relaxed), // sc.w      x5, x7, (x6)
-            (0x1c7322af, DataSize::Word, Ordering::Acquire), // sc.w.aq   x5, x7, (x6)
-            (0x1a7322af, DataSize::Word, Ordering::Release), // sc.w.rl   x5, x7, (x6)
-            (0x1e7322af, DataSize::Word, Ordering::SeqCst),  // sc.w.aqrl x5, x7, (x6)
-            (0x187332af, DataSize::DoubleWord, Ordering::Relaxed), // sc.d      x5, x7, (x6)
-            (0x1c7332af, DataSize::DoubleWord, Ordering::Acquire), // sc.d.aq   x5, x7, (x6)
-            (0x1a7332af, DataSize::DoubleWord, Ordering::Release), // sc.d.rl   x5, x7, (x6)
-            (0x1e7332af, DataSize::DoubleWord, Ordering::SeqCst), // sc.d.aqrl x5, x7, (x6)
+        let sc_cases = [
+            (0x1873_22af, DataSize::Word, Ordering::Relaxed),
+            (0x1c73_22af, DataSize::Word, Ordering::Acquire),
+            (0x1a73_22af, DataSize::Word, Ordering::Release),
+            (0x1e73_22af, DataSize::Word, Ordering::SeqCst),
+            (0x1873_32af, DataSize::DoubleWord, Ordering::Relaxed),
+            (0x1c73_32af, DataSize::DoubleWord, Ordering::Acquire),
+            (0x1a73_32af, DataSize::DoubleWord, Ordering::Release),
+            (0x1e73_32af, DataSize::DoubleWord, Ordering::SeqCst),
         ];
 
-        for (raw, size, ordering) in cases {
+        for (raw, size, ordering) in sc_cases {
             assert_eq!(
                 decode32(raw),
                 Instruction::StoreConditional {
@@ -2087,37 +2291,63 @@ mod test {
                 }
             );
         }
-    }
 
-    #[test]
-    fn decode_amo_all() {
-        let cases = [
-            (0x007322af, WordSize::Single, Ordering::Relaxed, AmoOp::Add), // amoadd.w
-            (0x007332af, WordSize::Double, Ordering::Relaxed, AmoOp::Add), // amoadd.d
-            (0x087322af, WordSize::Single, Ordering::Relaxed, AmoOp::Swap), // amoswap.w
-            (0x087332af, WordSize::Double, Ordering::Relaxed, AmoOp::Swap), // amoswap.d
-            (0x207322af, WordSize::Single, Ordering::Relaxed, AmoOp::Xor), // amoxor.w
-            (0x207332af, WordSize::Double, Ordering::Relaxed, AmoOp::Xor), // amoxor.d
-            (0x407322af, WordSize::Single, Ordering::Relaxed, AmoOp::Or),  // amoor.w
-            (0x407332af, WordSize::Double, Ordering::Relaxed, AmoOp::Or),  // amoor.d
-            (0x607322af, WordSize::Single, Ordering::Relaxed, AmoOp::And), // amoand.w
-            (0x607332af, WordSize::Double, Ordering::Relaxed, AmoOp::And), // amoand.d
-            (0x807322af, WordSize::Single, Ordering::Relaxed, AmoOp::Min), // amomin.w
-            (0x807332af, WordSize::Double, Ordering::Relaxed, AmoOp::Min), // amomin.d
-            (0xa07322af, WordSize::Single, Ordering::Relaxed, AmoOp::Max), // amomax.w
-            (0xa07332af, WordSize::Double, Ordering::Relaxed, AmoOp::Max), // amomax.d
-            (0xc07322af, WordSize::Single, Ordering::Relaxed, AmoOp::MinU), // amominu.w
-            (0xc07332af, WordSize::Double, Ordering::Relaxed, AmoOp::MinU), // amominu.d
-            (0xe07322af, WordSize::Single, Ordering::Relaxed, AmoOp::MaxU), // amomaxu.w
-            (0xe07332af, WordSize::Double, Ordering::Relaxed, AmoOp::MaxU), // amomaxu.d
-            // Ordering combinations on AMO instructions
-            (0x047322af, WordSize::Single, Ordering::Acquire, AmoOp::Add), // amoadd.w.aq
-            (0x027322af, WordSize::Single, Ordering::Release, AmoOp::Add), // amoadd.w.rl
-            (0x067322af, WordSize::Single, Ordering::SeqCst, AmoOp::Add),  // amoadd.w.aqrl
-            (0x0e7332af, WordSize::Double, Ordering::SeqCst, AmoOp::Swap), // amoswap.d.aqrl
+        let amo_cases = [
+            (0x0073_22af, WordSize::Single, Ordering::Relaxed, AmoOp::Add),
+            (0x0073_32af, WordSize::Double, Ordering::Relaxed, AmoOp::Add),
+            (
+                0x0873_22af,
+                WordSize::Single,
+                Ordering::Relaxed,
+                AmoOp::Swap,
+            ),
+            (
+                0x0873_32af,
+                WordSize::Double,
+                Ordering::Relaxed,
+                AmoOp::Swap,
+            ),
+            (0x2073_22af, WordSize::Single, Ordering::Relaxed, AmoOp::Xor),
+            (0x2073_32af, WordSize::Double, Ordering::Relaxed, AmoOp::Xor),
+            (0x4073_22af, WordSize::Single, Ordering::Relaxed, AmoOp::Or),
+            (0x4073_32af, WordSize::Double, Ordering::Relaxed, AmoOp::Or),
+            (0x6073_22af, WordSize::Single, Ordering::Relaxed, AmoOp::And),
+            (0x6073_32af, WordSize::Double, Ordering::Relaxed, AmoOp::And),
+            (0x8073_22af, WordSize::Single, Ordering::Relaxed, AmoOp::Min),
+            (0x8073_32af, WordSize::Double, Ordering::Relaxed, AmoOp::Min),
+            (0xa073_22af, WordSize::Single, Ordering::Relaxed, AmoOp::Max),
+            (0xa073_32af, WordSize::Double, Ordering::Relaxed, AmoOp::Max),
+            (
+                0xc073_22af,
+                WordSize::Single,
+                Ordering::Relaxed,
+                AmoOp::MinU,
+            ),
+            (
+                0xc073_32af,
+                WordSize::Double,
+                Ordering::Relaxed,
+                AmoOp::MinU,
+            ),
+            (
+                0xe073_22af,
+                WordSize::Single,
+                Ordering::Relaxed,
+                AmoOp::MaxU,
+            ),
+            (
+                0xe073_32af,
+                WordSize::Double,
+                Ordering::Relaxed,
+                AmoOp::MaxU,
+            ),
+            (0x0473_22af, WordSize::Single, Ordering::Acquire, AmoOp::Add),
+            (0x0273_22af, WordSize::Single, Ordering::Release, AmoOp::Add),
+            (0x0673_22af, WordSize::Single, Ordering::SeqCst, AmoOp::Add),
+            (0x0e73_32af, WordSize::Double, Ordering::SeqCst, AmoOp::Swap),
         ];
 
-        for (raw, width, ordering, op) in cases {
+        for (raw, width, ordering, op) in amo_cases {
             assert_eq!(
                 decode32(raw),
                 Instruction::Atomic {
@@ -2132,32 +2362,10 @@ mod test {
         }
     }
 
-    #[test]
-    #[should_panic(expected = "unsupported instruction")]
-    fn decode_lr_with_nonzero_rs2_panics() {
-        // lr.w requires rs2 == 0; encoding rs2 = x1 must be rejected
-        decode32(0x101322af);
-    }
-
-    #[test]
-    #[should_panic(expected = "unsupported instruction")]
-    fn decode_invalid_amo_funct5_panics() {
-        // funct5 = 0x05 is not a valid A-extension instruction
-        decode32(0x287322af);
-    }
-
-    #[test]
-    #[should_panic(expected = "unsupported instruction")]
-    fn decode_invalid_amo_width_panics() {
-        // funct3 = 0x1 (16-bit) is invalid on opcode 0b0101111
-        decode32(0x007312af);
-    }
-
     // --- RV64DC Compressed Instructions ---
 
     #[test]
     fn decode_compressed_quadrant0() {
-        // c.addi4spn x8, sp, 4 / x10, sp, 556 / x15, sp, 1020 (max unsigned)
         for (raw, rd, imm) in [(0x0040, 8, 4), (0x1468, 10, 556), (0x1ffc, 15, 1020)] {
             assert_eq!(
                 decode16(raw),
@@ -2171,9 +2379,8 @@ mod test {
             );
         }
 
-        // c.fld f11, 168(x9)
         assert_eq!(
-            decode16(0x34cc),
+            decode16(0x34cc), // c.fld f11, 168(x9)
             Instruction::FpuLoad {
                 rd: 11,
                 rs1: 9,
@@ -2181,10 +2388,8 @@ mod test {
                 width: FloatSize::Double,
             }
         );
-
-        // c.lw x13, 88(x10)
         assert_eq!(
-            decode16(0x4d34),
+            decode16(0x4d34), // c.lw x13, 88(x10)
             Instruction::Load {
                 rd: 13,
                 rs1: 10,
@@ -2193,22 +2398,18 @@ mod test {
                 extend: SignExtend::Msb,
             }
         );
-
-        // c.ld x11, 168(x9)
         assert_eq!(
-            decode16(0x74cc),
+            decode16(0x74cc), // c.ld x11, 168(x9)
             Instruction::Load {
                 rd: 11,
                 rs1: 9,
                 imm: 168,
                 size: DataSize::DoubleWord,
-                extend: SignExtend::Msb,
+                extend: SignExtend::Zero,
             }
         );
-
-        // c.fsd f11, 168(x9)
         assert_eq!(
-            decode16(0xb4cc),
+            decode16(0xb4cc), // c.fsd f11, 168(x9)
             Instruction::FpuStore {
                 rs1: 9,
                 rs2: 11,
@@ -2216,10 +2417,8 @@ mod test {
                 width: FloatSize::Double,
             }
         );
-
-        // c.sw x13, 44(x10)
         assert_eq!(
-            decode16(0xd554),
+            decode16(0xd554), // c.sw x13, 44(x10)
             Instruction::Store {
                 rs1: 10,
                 rs2: 13,
@@ -2227,10 +2426,8 @@ mod test {
                 size: DataSize::Word,
             }
         );
-
-        // c.sd x11, 168(x9)
         assert_eq!(
-            decode16(0xf4cc),
+            decode16(0xf4cc), // c.sd x11, 168(x9)
             Instruction::Store {
                 rs1: 9,
                 rs2: 11,
@@ -2241,8 +2438,7 @@ mod test {
     }
 
     #[test]
-    fn decode_compressed_quadrant1_immediates_and_alu() {
-        // c.nop, c.nop HINT (imm != 0), c.addi HINT (imm == 0), c.addi positive/negative
+    fn decode_compressed_quadrant1() {
         let addi_cases = [
             (0x0001, 0, 0, 0, WordSize::Double),     // c.nop
             (0x0005, 0, 0, 1, WordSize::Double),     // c.nop HINT
@@ -2272,26 +2468,22 @@ mod test {
             );
         }
 
-        // c.lui positive, negative, and rd == 0 HINT
         for (raw, rd, imm) in [
             (0x61fd, 3, 0x1f000),
             (0x7181, 3, -0x20000),
             (0x70fd, 1, -0x1000),
-            (0x6005, 0, 0x1000),
+            (0x6005, 0, 0x1000), // rd == 0 HINT
         ] {
             assert_eq!(decode16(raw), Instruction::Lui { rd, imm });
         }
 
-        // c.srli, c.srai (including 6-bit RV64 shamt >= 32 and shamt == 0 HINT), c.andi
-        let cb_alu_cases = [
+        for (raw, rd, imm, op) in [
             (0x9095, 9, 37, AluOp::Srl),  // c.srli x9, 37
-            (0x8081, 9, 0, AluOp::Srl),   // c.srli x9, 0 (HINT)
+            (0x8081, 9, 0, AluOp::Srl),   // c.srli HINT
             (0x977d, 14, 63, AluOp::Sra), // c.srai x14, 63
             (0x9a7d, 12, -1, AluOp::And), // c.andi x12, -1
             (0x8a3d, 12, 15, AluOp::And), // c.andi x12, 15
-        ];
-
-        for (raw, rd, imm, op) in cb_alu_cases {
+        ] {
             assert_eq!(
                 decode16(raw),
                 Instruction::AluIType {
@@ -2304,17 +2496,14 @@ mod test {
             );
         }
 
-        // CA register-register ops: rd' = x10, rs2' = x13
-        let ca_cases = [
+        for (raw, op, width) in [
             (0x8d15, AluOp::Sub, WordSize::Double), // c.sub
             (0x8d35, AluOp::Xor, WordSize::Double), // c.xor
             (0x8d55, AluOp::Or, WordSize::Double),  // c.or
             (0x8d75, AluOp::And, WordSize::Double), // c.and
             (0x9d15, AluOp::Sub, WordSize::Single), // c.subw
             (0x9d35, AluOp::Add, WordSize::Single), // c.addw
-        ];
-
-        for (raw, op, width) in ca_cases {
+        ] {
             assert_eq!(
                 decode16(raw),
                 Instruction::AluRType {
@@ -2326,11 +2515,7 @@ mod test {
                 }
             );
         }
-    }
 
-    #[test]
-    fn decode_compressed_quadrant1_jumps_and_branches() {
-        // c.j positive and negative scrambled offsets
         for (raw, imm) in [
             (0xab99, 1366),
             (0xbffd, -2),
@@ -2340,9 +2525,8 @@ mod test {
             assert_eq!(decode16(raw), Instruction::Jal { rd: 0, imm });
         }
 
-        // c.beqz x8, +172
         assert_eq!(
-            decode16(0xc455),
+            decode16(0xc455), // c.beqz x8, +172
             Instruction::Branch {
                 rs1: 8,
                 rs2: 0,
@@ -2350,10 +2534,8 @@ mod test {
                 cond: Condition::Eq,
             }
         );
-
-        // c.bnez x15, -174
         assert_eq!(
-            decode16(0xfba9),
+            decode16(0xfba9), // c.bnez x15, -174
             Instruction::Branch {
                 rs1: 15,
                 rs2: 0,
@@ -2365,7 +2547,6 @@ mod test {
 
     #[test]
     fn decode_compressed_quadrant2() {
-        // c.slli x11, 37 + HINTs (rd == 0, shamt == 0)
         for (raw, rd, imm) in [(0x1596, 11, 37), (0x0006, 0, 1), (0x0282, 5, 0)] {
             assert_eq!(
                 decode16(raw),
@@ -2379,9 +2560,8 @@ mod test {
             );
         }
 
-        // c.fldsp f0, 360(sp) — rd == 0 is valid for floating-point loads
         assert_eq!(
-            decode16(0x3036),
+            decode16(0x3036), // c.fldsp f0, 360(sp) (rd == 0 valid for FP)
             Instruction::FpuLoad {
                 rd: 0,
                 rs1: 2,
@@ -2389,10 +2569,8 @@ mod test {
                 width: FloatSize::Double,
             }
         );
-
-        // c.lwsp x18, 180(sp)
         assert_eq!(
-            decode16(0x595a),
+            decode16(0x595a), // c.lwsp x18, 180(sp)
             Instruction::Load {
                 rd: 18,
                 rs1: 2,
@@ -2401,46 +2579,23 @@ mod test {
                 extend: SignExtend::Msb,
             }
         );
-
-        // c.ldsp x17, 360(sp)
         assert_eq!(
-            decode16(0x78b6),
+            decode16(0x78b6), // c.ldsp x17, 360(sp)
             Instruction::Load {
                 rd: 17,
                 rs1: 2,
                 imm: 360,
                 size: DataSize::DoubleWord,
-                extend: SignExtend::Msb,
+                extend: SignExtend::Zero,
             }
         );
 
-        // CR format: c.jr, c.mv (+ HINT), c.ebreak, c.jalr, c.add (+ HINT)
         assert_eq!(
             decode16(0x8082), // c.jr x1
             Instruction::Jalr {
                 rd: 0,
                 rs1: 1,
                 imm: 0,
-            }
-        );
-        assert_eq!(
-            decode16(0x82ce), // c.mv x5, x19
-            Instruction::AluRType {
-                rd: 5,
-                rs1: 0,
-                rs2: 19,
-                op: AluOp::Add,
-                width: WordSize::Double,
-            }
-        );
-        assert_eq!(
-            decode16(0x804e), // c.mv x0, x19 (HINT)
-            Instruction::AluRType {
-                rd: 0,
-                rs1: 0,
-                rs2: 19,
-                op: AluOp::Add,
-                width: WordSize::Double,
             }
         );
         assert_eq!(decode16(0x9002), Instruction::EBreak);
@@ -2452,30 +2607,26 @@ mod test {
                 imm: 0,
             }
         );
-        assert_eq!(
-            decode16(0x92ce), // c.add x5, x5, x19
-            Instruction::AluRType {
-                rd: 5,
-                rs1: 5,
-                rs2: 19,
-                op: AluOp::Add,
-                width: WordSize::Double,
-            }
-        );
-        assert_eq!(
-            decode16(0x904e), // c.add x0, x0, x19 (HINT)
-            Instruction::AluRType {
-                rd: 0,
-                rs1: 0,
-                rs2: 19,
-                op: AluOp::Add,
-                width: WordSize::Double,
-            }
-        );
+        for (raw, rd, rs1, rs2) in [
+            (0x82ce, 5, 0, 19), // c.mv x5, x19
+            (0x804e, 0, 0, 19), // c.mv x0, x19 (HINT)
+            (0x92ce, 5, 5, 19), // c.add x5, x5, x19
+            (0x904e, 0, 0, 19), // c.add x0, x0, x19 (HINT)
+        ] {
+            assert_eq!(
+                decode16(raw),
+                Instruction::AluRType {
+                    rd,
+                    rs1,
+                    rs2,
+                    op: AluOp::Add,
+                    width: WordSize::Double,
+                }
+            );
+        }
 
-        // c.fsdsp f0, 280(sp)
         assert_eq!(
-            decode16(0xae02),
+            decode16(0xae02), // c.fsdsp f0, 280(sp)
             Instruction::FpuStore {
                 rs1: 2,
                 rs2: 0,
@@ -2483,10 +2634,8 @@ mod test {
                 width: FloatSize::Double,
             }
         );
-
-        // c.swsp x22, 148(sp)
         assert_eq!(
-            decode16(0xcb5a),
+            decode16(0xcb5a), // c.swsp x22, 148(sp)
             Instruction::Store {
                 rs1: 2,
                 rs2: 22,
@@ -2494,10 +2643,8 @@ mod test {
                 size: DataSize::Word,
             }
         );
-
-        // c.sdsp x21, 280(sp)
         assert_eq!(
-            decode16(0xee56),
+            decode16(0xee56), // c.sdsp x21, 280(sp)
             Instruction::Store {
                 rs1: 2,
                 rs2: 21,
@@ -2509,38 +2656,110 @@ mod test {
 
     #[test]
     fn decode_compressed_illegal() {
-        let illegal_cases: [u16; 9] = [
-            0x0000, // all-zero illegal instruction
-            0x001c, // c.addi4spn with imm == 0
-            0x2005, // c.addiw with rd == 0
-            0x6101, // c.addi16sp with imm == 0
-            0x6181, // c.lui with imm == 0, rd != 0
-            0x6001, // c.lui with imm == 0, rd == 0
-            0x4012, // c.lwsp with rd == 0
-            0x6006, // c.ldsp with rd == 0
-            0x8002, // c.jr with rs1 == 0
-        ];
-
-        for raw in illegal_cases {
+        for raw in [
+            0x0000u16, // all-zero illegal instruction
+            0x001c,    // c.addi4spn with imm == 0
+            0x2001,    // c.addiw with rd == 0, imm == 0
+            0x2005,    // c.addiw with rd == 0, imm != 0
+            0x6101,    // c.addi16sp with imm == 0
+            0x6181,    // c.lui with imm == 0, rd != 0
+            0x6001,    // c.lui with imm == 0, rd == 0
+            0x4012,    // c.lwsp with rd == 0
+            0x6006,    // c.ldsp with rd == 0
+            0x8002,    // c.jr with rs1 == 0
+        ] {
             assert_eq!(
                 decode16(raw),
                 Instruction::Illegal(IllegalEncoding {
                     instruction: raw as _,
-                })
+                }),
+                "expected illegal for 0x{raw:04x}"
             );
         }
     }
 
-    fn make_segment(base: u64, halfwords: &[u16]) -> CodeSegment {
-        let bytes: Vec<u8> = halfwords.iter().flat_map(|h| h.to_le_bytes()).collect();
+    #[test]
+    fn decode_unsupported_encodings_panic() {
+        let unsupported_32: [u32; 17] = [
+            0x0000_0000, // all-zeros / invalid opcode
+            0xffff_ffff, // all-ones / invalid opcode
+            0x0201_109b, // slliw with bit 25 == 1
+            0x0201_509b, // srliw with bit 25 == 1
+            0x4201_509b, // sraiw with bit 25 == 1
+            0x0001_10e7, // jalr with f3 != 0
+            0x0000_00f3, // ecall with rd != 0
+            0x0010_8073, // ebreak with rs1 != 0
+            0xc014_c273, // SYSTEM with f3 == 4
+            0x1013_22af, // lr.w with rs2 != 0
+            0x2873_22af, // invalid AMO funct5 (0x05)
+            0x0073_12af, // invalid AMO width (f3 == 1)
+            0x5a15_34d3, // fsqrt.d with rs2 != 0
+            0x4002_01d3, // fcvt.s.s
+            0x4212_01d3, // fcvt.d.d
+            0xe012_01d3, // fmv.x.w with rs2 != 0
+            0xf002_11d3, // fmv.w.x with f3 != 0
+        ];
 
-        CodeSegment::from_bytes(&bytes, base).expect("valid test code segment")
+        for raw in unsupported_32 {
+            assert!(
+                std::panic::catch_unwind(|| decode32(raw)).is_err(),
+                "expected panic for unsupported 32-bit instruction 0x{raw:08x}"
+            );
+        }
+
+        let unsupported_16: [u16; 4] = [
+            0x8000, // Q0 f3 == 0x4 (reserved)
+            0x9c41, // Q1 f3 == 0x4, bit12 == 1, f2_low == 0b10 (reserved)
+            0x9c61, // Q1 f3 == 0x4, bit12 == 1, f2_low == 0b11 (reserved)
+            0x0003, // quadrant 0b11 (not a 16-bit instruction)
+        ];
+
+        for raw in unsupported_16 {
+            assert!(
+                std::panic::catch_unwind(|| decode16(raw)).is_err(),
+                "expected panic for unsupported 16-bit instruction 0x{raw:04x}"
+            );
+        }
     }
 
-    fn make_mem(base: u64, halfwords: &[u16]) -> InstructionMemory {
-        let bytes: Vec<u8> = halfwords.iter().flat_map(|h| h.to_le_bytes()).collect();
+    // --- CodeSegment & InstructionMemory ---
 
-        InstructionMemory::from_bytes(&bytes, base).expect("valid test instruction memory")
+    #[test]
+    fn code_segment_and_memory_validation() {
+        assert_eq!(
+            CodeSegment::from_bytes(&[], 0x1000).unwrap_err(),
+            InvalidCodeSegmentError::Empty
+        );
+        assert_eq!(
+            CodeSegment::from_bytes(&[0x01, 0x00, 0x02], 0x1000).unwrap_err(),
+            InvalidCodeSegmentError::LeftoverBytes
+        );
+        assert_eq!(
+            CodeSegment::from_bytes(&[0x01, 0x00], 0x1001).unwrap_err(),
+            InvalidCodeSegmentError::Misaligned {
+                base_address: 0x1001
+            }
+        );
+        assert_eq!(
+            CodeSegment::from_bytes(&[0x01, 0x00], u64::MAX - 1).unwrap_err(),
+            InvalidCodeSegmentError::AddressOverflow
+        );
+
+        let high = CodeSegment::from_bytes(&[0x01, 0x00], u64::MAX - 3).unwrap();
+        assert_eq!(high.end_address(), u64::MAX - 1);
+
+        assert_eq!(
+            InstructionMemory::from_segments(vec![]).unwrap_err(),
+            InstructionLoadError::CodeSegment(InvalidCodeSegmentError::Empty)
+        );
+        assert_eq!(
+            InstructionMemory::from_segments(vec![
+                make_segment(0x1000, &[0x0001, 0x0001]),
+                make_segment(0x1002, &[0x0001]),
+            ])
+            .unwrap_err(),
+            InstructionLoadError::OverlappingSegments
+        );
     }
 
     #[test]
@@ -2550,7 +2769,7 @@ mod test {
             base,
             &[
                 0x00fd, // 0x1000 (2B): c.addi x1, 31
-                0x02b3, 0x0073, // 0x1002 (4B): add x5, x6, x7 (straddles 0x1004)
+                0x0093, 0x8001, // 0x1002 (4B): addi x1, x2, -2048 (straddles 0x1004)
                 0x9002, // 0x1006 (2B): c.ebreak
                 0x0073, 0x0000, // 0x1008 (4B): ecall (4-byte aligned)
                 0x0001, // 0x100c (2B): c.nop (final 2 bytes of segment)
@@ -2569,10 +2788,10 @@ mod test {
                 2,
             ),
             (
-                Instruction::AluRType {
-                    rd: 5,
-                    rs1: 6,
-                    rs2: 7,
+                Instruction::AluIType {
+                    rd: 1,
+                    rs1: 2,
+                    imm: -2048,
                     op: AluOp::Add,
                     width: WordSize::Double,
                 },
@@ -2594,10 +2813,8 @@ mod test {
 
         let mut pc = base;
         for (expected_instr, expected_len) in expected {
-            let (instr, len) = mem.fetch(pc).expect("valid instruction");
-            assert_eq!(instr, expected_instr);
-            assert_eq!(len, expected_len);
-            pc += len;
+            assert_eq!(mem.fetch(pc), Ok((expected_instr, expected_len)));
+            pc += expected_len;
         }
 
         assert_eq!(pc, base + 14);
@@ -2605,126 +2822,67 @@ mod test {
     }
 
     #[test]
-    fn fetch_32bit_starting_at_2byte_aligned_address() {
-        let base = 0x1000;
-        // 0x8001_0093 = addi x1, x2, -2048 -> low halfword 0x0093, high halfword 0x8001
-        let mem = make_mem(base, &[0x0001, 0x0093, 0x8001]);
-
-        assert_eq!(
-            mem.fetch(base + 2),
-            Ok((
-                Instruction::AluIType {
-                    rd: 1,
-                    rs1: 2,
-                    imm: -2048,
-                    op: AluOp::Add,
-                    width: WordSize::Double,
-                },
-                4,
-            ))
-        );
-    }
-
-    #[test]
-    fn fetch_compressed_in_final_two_bytes_does_not_overread() {
-        // Segment is only 2 bytes total — eager 4-byte fetch would falsely return OutOfRange
+    fn fetch_boundary_alignment_and_truncation_errors() {
         let single = make_mem(0x2000, &[0x9002]);
+        assert_eq!(
+            single.fetch(0x1ffe),
+            Err(FetchError::OutOfRange { pc: 0x1ffe })
+        );
         assert_eq!(single.fetch(0x2000), Ok((Instruction::EBreak, 2)));
         assert_eq!(
             single.fetch(0x2002),
             Err(FetchError::OutOfRange { pc: 0x2002 })
         );
 
-        // Odd multiple of 2 bytes (6 bytes): 32-bit instruction followed by trailing 16-bit
-        let trailing = make_mem(0x2000, &[0x0073, 0x0000, 0x9002]);
-        assert_eq!(trailing.fetch(0x2000), Ok((Instruction::ECall, 4)));
-        assert_eq!(trailing.fetch(0x2004), Ok((Instruction::EBreak, 2)));
+        // 0x0000 is a valid 2-byte fetch returning Instruction::Illegal
+        let illegal = make_mem(0x1000, &[0x0000]);
         assert_eq!(
-            trailing.fetch(0x2006),
-            Err(FetchError::OutOfRange { pc: 0x2006 })
-        );
-    }
-
-    #[test]
-    fn fetch_truncated_32bit_at_segment_end_is_out_of_range() {
-        // Low halfword ends in 0b11 (indicates 32-bit instruction), but high halfword is missing
-        let mem = make_mem(0x1000, &[0x0001, 0x0073]);
-
-        assert_eq!(
-            mem.fetch(0x1000),
-            Ok((
-                Instruction::AluIType {
-                    rd: 0,
-                    rs1: 0,
-                    imm: 0,
-                    op: AluOp::Add,
-                    width: WordSize::Double,
-                },
-                2,
-            ))
-        );
-        assert_eq!(
-            mem.fetch(0x1002),
-            Err(FetchError::OutOfRange { pc: 0x1002 })
+            illegal.fetch(0x1000),
+            Ok((Instruction::Illegal(IllegalEncoding { instruction: 0 }), 2))
         );
 
-        // Single-halfword segment starting with a 32-bit prefix
+        // Truncated 32-bit prefix at segment end
         let only_low = make_mem(0x1000, &[0x02b3]);
         assert_eq!(
             only_low.fetch(0x1000),
             Err(FetchError::OutOfRange { pc: 0x1000 })
         );
-    }
 
-    #[test]
-    fn fetch_odd_addresses_are_misaligned() {
-        let mem = make_mem(0x1000, &[0x0001, 0x0073, 0x0000]);
+        let trailing_low = make_mem(0x1000, &[0x0001, 0x0073]);
+        assert_eq!(
+            trailing_low.fetch(0x1002),
+            Err(FetchError::OutOfRange { pc: 0x1002 })
+        );
 
+        // Odd PCs fail with Misaligned before range check
         for pc in [0x0fff, 0x1001, 0x1003, 0x1005, u64::MAX] {
-            assert_eq!(mem.fetch(pc), Err(FetchError::Misaligned { pc }));
+            assert_eq!(trailing_low.fetch(pc), Err(FetchError::Misaligned { pc }));
         }
     }
 
     #[test]
-    fn fetch_out_of_range_and_illegal_compressed() {
-        // 0x0000 is a valid 2-byte fetch that decodes to Instruction::Illegal
-        let mem = make_mem(0x1000, &[0x0000]);
-
-        assert_eq!(
-            mem.fetch(0x0ffe),
-            Err(FetchError::OutOfRange { pc: 0x0ffe })
-        );
-        assert_eq!(
-            mem.fetch(0x1000),
-            Ok((Instruction::Illegal(IllegalEncoding { instruction: 0 }), 2))
-        );
-        assert_eq!(
-            mem.fetch(0x1002),
-            Err(FetchError::OutOfRange { pc: 0x1002 })
-        );
-    }
-
-    #[test]
-    fn fetch_across_disjoint_segments_and_gaps() {
-        // Deliberately passed out of address order to verify sorting on construction
-        let high_seg = make_segment(0x4000, &[0x0073, 0x0000]); // ecall
-        let low_seg = make_segment(0x1000, &[0x9002, 0x02b3]); // c.ebreak + trailing 32-bit low halfword
-
-        let mem = InstructionMemory::from_segments(vec![high_seg, low_seg])
-            .expect("non-overlapping segments");
+    fn fetch_across_disjoint_and_contiguous_segments() {
+        let mem = InstructionMemory::from_segments(vec![
+            make_segment(0x4000, &[0x0073, 0x0000]), // ecall
+            make_segment(0x1004, &[0x9002]),         // contiguous c.ebreak
+            make_segment(0x1000, &[0x9002, 0x02b3]), // c.ebreak + trailing 32-bit low halfword
+        ])
+        .expect("non-overlapping segments");
 
         assert_eq!(mem.fetch(0x1000), Ok((Instruction::EBreak, 2)));
-        // Must not read across the unmapped gap into 0x4000
         assert_eq!(
             mem.fetch(0x1002),
             Err(FetchError::OutOfRange { pc: 0x1002 })
         );
-        // Unmapped gap
+        assert_eq!(mem.fetch(0x1004), Ok((Instruction::EBreak, 2)));
+        assert_eq!(
+            mem.fetch(0x1006),
+            Err(FetchError::OutOfRange { pc: 0x1006 })
+        );
         assert_eq!(
             mem.fetch(0x2000),
             Err(FetchError::OutOfRange { pc: 0x2000 })
         );
-        // Second segment
         assert_eq!(mem.fetch(0x4000), Ok((Instruction::ECall, 4)));
         assert_eq!(
             mem.fetch(0x4004),
