@@ -11,8 +11,9 @@ use crate::{
     syscall_context::{ErrNo, Fd, FileMode, SyscallContext},
 };
 
-const STACK_SIZE: usize = 4096;
+const SYS_SCRATCH_SIZE: usize = 4096;
 const PAGE_SIZE: u64 = 1 << 12;
+const MAX_FILENAME_LEN: usize = 4096;
 const THREAD_ID: u64 = 1;
 const ID: u64 = 1000;
 
@@ -835,7 +836,7 @@ impl Cpu {
         let flags = self.register_file.read(RegisterFile::A2) as u32;
 
         const AT_FDCWD: Fd = -100;
-        let filename = read_c_string(&self.data_memory, addr, STACK_SIZE)?;
+        let filename = read_c_string(&self.data_memory, addr, MAX_FILENAME_LEN)?;
         if filename.is_empty() {
             return Err(ErrNo::ENOENT);
         }
@@ -1059,6 +1060,10 @@ impl Cpu {
         Ok(THREAD_ID)
     }
 
+    fn sys_brk(&mut self) -> Result<u64, ErrNo> {
+        todo!()
+    }
+
     fn sys_ioctl(&mut self) -> Result<u64, ErrNo> {
         let fd = self.register_file.read(RegisterFile::A0) as Fd;
 
@@ -1072,8 +1077,8 @@ impl Cpu {
     fn syscall(&mut self) -> Result<ExecutionResult, CpuStepError> {
         let sys = self.register_file.read(RegisterFile::A7);
 
-        // TODO: make buffers local to functions
-        let mut scratch = [0u8; STACK_SIZE];
+        // TODO: make buffers local to functions?
+        let mut scratch = [0u8; SYS_SCRATCH_SIZE];
 
         // https://syscall.sh/riscv64/
         // https://www.chromium.org/chromium-os/developer-library/reference/linux-constants/errnos/
@@ -1092,6 +1097,7 @@ impl Cpu {
                 return Ok(ExecutionResult::Exit(status_code as _));
             }
             96 => self.sys_set_tid_address(),
+            214 => self.sys_brk(),
 
             other => return Err(CpuStepError::UnsupportedSyscall(other)),
         };
@@ -1478,7 +1484,7 @@ impl Cpu {
                 let addr = self.register_file.read(rs1);
                 let value = self.register_file.read(rs2);
 
-                self.data_memory.check_access(addr, size)?;
+                self.data_memory.check_aligned_access(addr, size)?;
 
                 let new_reservation = ReservationSet { addr, size };
 
@@ -1685,7 +1691,7 @@ mod test {
 
     #[test]
     fn load_and_store() {
-        // misaligned load
+        // misaligned load, which is ok for non-atomic loads
         let program = [
             0x00a00093, // addi x1, x0, 10
             0x0000a103, // lw x2, 0(x1)
@@ -1693,13 +1699,7 @@ mod test {
         let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
         // For testing
         cpu.register_file.write(RegisterFile::STACK_PTR, 0);
-        assert!(
-            cpu.run_test(program.len()).unwrap_err()
-                == CpuStepError::DataMemory(AddrError::Misaligned {
-                    addr: 10,
-                    proper_align: 4
-                })
-        );
+        assert!(cpu.run_test(program.len()).is_ok());
 
         let program = [
             0x00c00093, // addi x1, x0, 12

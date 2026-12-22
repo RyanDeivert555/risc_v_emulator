@@ -246,7 +246,7 @@ impl SyscallContext {
                 let is_dir = file.metadata().map(|m| m.is_dir()).map_err(|e| e.kind())?;
 
                 if is_dir {
-                    Ok(&path)
+                    Ok(path)
                 } else {
                     Err(ErrNo::ENOTDIR)
                 }

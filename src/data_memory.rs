@@ -21,7 +21,7 @@ pub enum AddrError {
     OutOfRange { addr: u64 },
 }
 
-struct AlignedSlot {
+struct Slot {
     index: usize,
     shift: u8,
     mask: u64,
@@ -42,14 +42,7 @@ impl DataMemory {
         }
     }
 
-    fn aligned_slot(&self, addr: u64, size: DataSize) -> Result<AlignedSlot, AddrError> {
-        if !addr.is_multiple_of(size as _) {
-            return Err(AddrError::Misaligned {
-                addr,
-                proper_align: size as _,
-            });
-        }
-
+    fn slot(&self, addr: u64, size: DataSize) -> Result<Slot, AddrError> {
         let index = addr as usize / 8;
         if index >= self.ram.len() {
             return Err(AddrError::OutOfRange { addr });
@@ -64,7 +57,18 @@ impl DataMemory {
             DataSize::DoubleWord => 0xffff_ffff_ffff_ffff,
         };
 
-        Ok(AlignedSlot { index, shift, mask })
+        Ok(Slot { index, shift, mask })
+    }
+
+    fn aligned_slot(&self, addr: u64, size: DataSize) -> Result<Slot, AddrError> {
+        if !addr.is_multiple_of(size as _) {
+            Err(AddrError::Misaligned {
+                addr,
+                proper_align: size as _,
+            })
+        } else {
+            self.slot(addr, size)
+        }
     }
 
     fn check_range(&self, addr: u64, len: u64) -> Result<(), AddrError> {
@@ -80,13 +84,14 @@ impl DataMemory {
         }
     }
 
-    pub fn check_access(&self, addr: u64, size: DataSize) -> Result<(), AddrError> {
+    pub fn check_aligned_access(&self, addr: u64, size: DataSize) -> Result<(), AddrError> {
         self.aligned_slot(addr, size).map(|_| ())
     }
 
     pub fn read(&self, addr: u64, size: DataSize, extend: SignExtend) -> Result<u64, AddrError> {
-        let slot = self.aligned_slot(addr, size)?;
-        let raw = (self.ram[slot.index].load(Ordering::Relaxed) >> slot.shift) & slot.mask;
+        let mut buffer = [0u8; 8];
+        self.read_into(addr, &mut buffer[..size as usize])?;
+        let raw = u64::from_le_bytes(buffer);
 
         Ok(match extend {
             SignExtend::Zero => raw,
@@ -99,18 +104,9 @@ impl DataMemory {
     }
 
     pub fn write(&self, addr: u64, data: u64, size: DataSize) -> Result<(), AddrError> {
-        let slot = self.aligned_slot(addr, size)?;
-        match size {
-            // No need for any shifting with double words
-            DataSize::DoubleWord => self.ram[slot.index].store(data, Ordering::Relaxed),
-            _ => {
-                self.ram[slot.index].update(Ordering::Relaxed, Ordering::Relaxed, |raw| {
-                    (raw & !(slot.mask << slot.shift)) | ((data & slot.mask) << slot.shift)
-                });
-            }
-        }
+        let buffer = data.to_le_bytes();
 
-        Ok(())
+        self.write_bytes(addr, &buffer[..size as usize])
     }
 
     pub fn write_bytes(&self, addr: u64, src: &[u8]) -> Result<(), AddrError> {
@@ -166,7 +162,6 @@ impl DataMemory {
         Ok(())
     }
 
-    #[allow(unused, reason = "will be used for syscalls")]
     pub fn read_into(&self, addr: u64, dest: &mut [u8]) -> Result<(), AddrError> {
         self.check_range(addr, dest.len() as _)?;
 
@@ -354,60 +349,68 @@ mod test {
     fn alignment_errors() {
         let dm = DataMemory::new(1 << 12);
 
-        // HalfWord requires 2-byte alignment
-        assert_eq!(
-            dm.write(1, 0, DataSize::HalfWord),
-            Err(AddrError::Misaligned {
-                addr: 1,
-                proper_align: 2
-            })
-        );
-        assert_eq!(
-            dm.read(1, DataSize::HalfWord, SignExtend::Zero),
-            Err(AddrError::Misaligned {
-                addr: 1,
-                proper_align: 2
-            })
-        );
+        // alignment does not matter for non-atomic load/store
+        assert!(dm.write(1, 0, DataSize::HalfWord).is_ok());
+        assert!(dm.read(1, DataSize::HalfWord, SignExtend::Zero).is_ok());
         assert!(dm.write(2, 0x1234, DataSize::HalfWord).is_ok());
 
-        // Word requires 4-byte alignment
+        for offset in [1, 2, 3] {
+            assert!(dm.write(offset, 0, DataSize::Word).is_ok());
+            assert!(dm.read(offset, DataSize::Word, SignExtend::Zero).is_ok());
+        }
+        assert!(dm.write(4, 0x1234_5678, DataSize::Word).is_ok());
+
+        assert!(dm.write(4, 0, DataSize::DoubleWord).is_ok());
+        assert!(dm.read(4, DataSize::DoubleWord, SignExtend::Zero).is_ok());
+        assert!(
+            dm.write(8, 0x1234_5678_9abc_def0, DataSize::DoubleWord)
+                .is_ok()
+        );
+
+        // Cannot atomic read/write byes and half-words
         for offset in [1, 2, 3] {
             assert_eq!(
-                dm.write(offset, 0, DataSize::Word),
+                dm.atomic_write(offset, 0, DataSize::Word, Ordering::Relaxed),
                 Err(AddrError::Misaligned {
                     addr: offset,
                     proper_align: 4
                 })
             );
             assert_eq!(
-                dm.read(offset, DataSize::Word, SignExtend::Zero),
+                dm.atomic_read(offset, DataSize::Word, Ordering::Relaxed),
                 Err(AddrError::Misaligned {
                     addr: offset,
                     proper_align: 4
                 })
             );
         }
-        assert!(dm.write(4, 0x1234_5678, DataSize::Word).is_ok());
+        assert!(
+            dm.atomic_write(4, 0x1234_5678, DataSize::Word, Ordering::Relaxed)
+                .is_ok()
+        );
 
-        // DoubleWord requires 8-byte alignment
         assert_eq!(
-            dm.write(4, 0, DataSize::DoubleWord),
+            dm.atomic_write(4, 0, DataSize::DoubleWord, Ordering::Relaxed),
             Err(AddrError::Misaligned {
                 addr: 4,
                 proper_align: 8
             })
         );
         assert_eq!(
-            dm.read(4, DataSize::DoubleWord, SignExtend::Zero),
+            dm.atomic_read(4, DataSize::DoubleWord, Ordering::Relaxed),
             Err(AddrError::Misaligned {
                 addr: 4,
                 proper_align: 8
             })
         );
         assert!(
-            dm.write(8, 0x1234_5678_9abc_def0, DataSize::DoubleWord)
-                .is_ok()
+            dm.atomic_write(
+                8,
+                0x1234_5678_9abc_def0,
+                DataSize::DoubleWord,
+                Ordering::Relaxed
+            )
+            .is_ok()
         );
     }
 
