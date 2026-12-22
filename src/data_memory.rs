@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 #[repr(usize)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -46,7 +46,7 @@ impl MemoryRegion {
             "region size must be a non-zero multiple of 8"
         );
 
-        let count = (size / 8) as usize;
+        let count = usize::try_from(size / 8).expect("region size exceeds addressable memory");
         let memory = (0..count).map(|_| AtomicU64::default()).collect();
 
         Self::from_memory(start, permissions, memory)
@@ -76,10 +76,9 @@ impl MemoryRegion {
         if !(self.start..self.end).contains(&addr) {
             return Err(AddrError::OutOfRange { addr });
         }
-        let index = (addr - self.start) as usize / 8;
 
+        let index = ((addr - self.start) / 8) as usize;
         let shift = (((addr - self.start) % 8) * 8) as u8;
-
         let mask = match size {
             DataSize::Byte => 0xff,
             DataSize::HalfWord => 0xffff,
@@ -204,18 +203,29 @@ impl MemoryRegion {
     }
 
     fn atomic_read(&self, addr: u64, size: DataSize, ordering: Ordering) -> Result<u64, AddrError> {
+        assert!(
+            matches!(size, DataSize::Word | DataSize::DoubleWord),
+            "atomic_read only supports Word and DoubleWord"
+        );
+
         let slot = self.aligned_slot(addr, size)?;
         self.check_permissions(addr, Permissions::READ)?;
 
-        let ordering = match ordering {
-            Ordering::Release => Ordering::Relaxed,
-            Ordering::AcqRel => Ordering::Acquire,
-            other => other,
+        // RVWMO v2.0: LR.rl has no guaranteed ordering beyond relaxed; LR.aq is acquire-RCsc
+        // (SeqCst load); LR.aqrl is both acquire-RCsc and release-RCsc (fence before load).
+        let load_order = match ordering {
+            Ordering::Relaxed | Ordering::Release => Ordering::Relaxed,
+            Ordering::Acquire => Ordering::SeqCst,
+            _ => {
+                fence(Ordering::SeqCst);
+
+                Ordering::SeqCst
+            }
         };
 
-        let raw = (self.memory[slot.index].load(ordering) >> slot.shift) & slot.mask;
+        let raw = (self.memory[slot.index].load(load_order) >> slot.shift) & slot.mask;
 
-        // LR always sign extends
+        // LR.W always sign-extends bit 31 on RV64
         Ok(match size {
             DataSize::Word => raw as u32 as i32 as i64 as u64,
             DataSize::DoubleWord => raw,
@@ -230,19 +240,37 @@ impl MemoryRegion {
         size: DataSize,
         ordering: Ordering,
     ) -> Result<(), AddrError> {
+        assert!(
+            matches!(size, DataSize::Word | DataSize::DoubleWord),
+            "atomic_write only supports Word and DoubleWord"
+        );
+
         let slot = self.aligned_slot(addr, size)?;
         self.check_permissions(addr, Permissions::WRITE)?;
 
-        let ordering = match ordering {
-            Ordering::Acquire => Ordering::Relaxed,
-            Ordering::AcqRel => Ordering::Release,
-            other => other,
-        };
-
+        // RVWMO v2.0: SC.aq has no guaranteed ordering beyond relaxed; SC.rl is release-RCsc
+        // (SeqCst store); SC.aqrl is both release-RCsc and acquire-RCsc (fence after DoubleWord
+        // store, or SeqCst RMW update for Word).
         match size {
-            DataSize::DoubleWord => self.memory[slot.index].store(data, ordering),
+            DataSize::DoubleWord => match ordering {
+                Ordering::Relaxed | Ordering::Acquire => {
+                    self.memory[slot.index].store(data, Ordering::Relaxed);
+                }
+                Ordering::Release => {
+                    self.memory[slot.index].store(data, Ordering::SeqCst);
+                }
+                _ => {
+                    self.memory[slot.index].store(data, Ordering::SeqCst);
+
+                    fence(Ordering::SeqCst);
+                }
+            },
             DataSize::Word => {
-                self.memory[slot.index].update(ordering, Ordering::Relaxed, |raw| {
+                let order = match ordering {
+                    Ordering::Relaxed | Ordering::Acquire => Ordering::Relaxed,
+                    _ => Ordering::SeqCst,
+                };
+                self.memory[slot.index].update(order, order, |raw| {
                     (raw & !(slot.mask << slot.shift)) | ((data & slot.mask) << slot.shift)
                 });
             }
@@ -259,15 +287,22 @@ impl MemoryRegion {
         ordering: Ordering,
         mut op: impl FnMut(u64) -> u64,
     ) -> Result<u64, AddrError> {
+        assert!(
+            matches!(size, DataSize::Word | DataSize::DoubleWord),
+            "atomic_rmw only supports Word and DoubleWord"
+        );
+
         let slot = self.aligned_slot(addr, size)?;
         self.check_permissions(addr, Permissions::READ | Permissions::WRITE)?;
-        let fetch_order = match ordering {
-            Ordering::Release => Ordering::Relaxed,
-            Ordering::AcqRel => Ordering::Acquire,
-            other => other,
+
+        // RVWMO v2.0: AMO.aq, AMO.rl, and AMO.aqrl all carry RCsc annotations, which require
+        // SeqCst in Rust/C++20 to preserve [ppo:rcsc] ordering between RCsc operations.
+        let order = match ordering {
+            Ordering::Relaxed => Ordering::Relaxed,
+            _ => Ordering::SeqCst,
         };
 
-        let prev_word = self.memory[slot.index].update(ordering, fetch_order, |raw| {
+        let prev_word = self.memory[slot.index].update(order, order, |raw| {
             let old = (raw >> slot.shift) & slot.mask;
             let new = op(old) & slot.mask;
 
@@ -297,13 +332,15 @@ pub struct DataMemory {
 
 impl DataMemory {
     pub fn new(ram_size: u64) -> Self {
-        let count = (ram_size as usize).div_ceil(std::mem::size_of::<u64>());
-        let regions = if count == 0 {
+        let regions = if ram_size == 0 {
             Vec::new()
         } else {
+            let aligned_size = ram_size
+                .checked_next_multiple_of(8)
+                .expect("ram_size overflow");
             vec![MemoryRegion::new(
                 0,
-                count as u64 * 8,
+                aligned_size,
                 Permissions::READ | Permissions::WRITE,
             )]
         };
@@ -327,6 +364,7 @@ impl DataMemory {
         permissions: Permissions,
     ) -> Result<&[MemoryRegion], AddrError> {
         let partition = self.regions.partition_point(|r| r.end <= addr);
+
         if len == 0 {
             let in_region = self.regions.get(partition).is_some_and(|r| r.start <= addr);
             let at_region_end = partition > 0 && self.regions[partition - 1].end == addr;
@@ -608,7 +646,7 @@ mod test {
                 .is_ok()
         );
 
-        // Cannot atomic read/write byes and half-words
+        // Atomic accesses require natural alignment
         for offset in [1, 2, 3] {
             assert_eq!(
                 dm.atomic_write(offset, 0, DataSize::Word, Ordering::Relaxed),
@@ -940,6 +978,95 @@ mod test {
     }
 
     #[test]
+    fn atomic_rmw_word_double_orderings_and_errors() -> Result<(), AddrError> {
+        let dm = DataMemory::new(32);
+
+        // Two 32-bit words sharing slot 0; upper 32 bits returned by `op` must be masked
+        dm.write(0, 0x8000_0001, DataSize::Word)?;
+        dm.write(4, 0x7fff_fffe, DataSize::Word)?;
+
+        let old0 = dm.atomic_rmw(0, DataSize::Word, Ordering::AcqRel, |old| {
+            assert_eq!(old, 0x8000_0001);
+            0xdead_beef_0000_0000 | old.wrapping_add(1)
+        })?;
+        assert_eq!(old0, 0xffff_ffff_8000_0001);
+        assert_eq!(dm.read(0, DataSize::Word, SignExtend::Zero)?, 0x8000_0002);
+        assert_eq!(dm.read(4, DataSize::Word, SignExtend::Zero)?, 0x7fff_fffe);
+
+        let old4 = dm.atomic_rmw(4, DataSize::Word, Ordering::SeqCst, |old| {
+            assert_eq!(old, 0x7fff_fffe);
+            old.wrapping_add(2)
+        })?;
+        assert_eq!(old4, 0x0000_0000_7fff_fffe);
+        assert_eq!(dm.read(0, DataSize::Word, SignExtend::Zero)?, 0x8000_0002);
+        assert_eq!(dm.read(4, DataSize::Word, SignExtend::Zero)?, 0x8000_0000);
+
+        // DoubleWord + all Ordering variants
+        dm.write(8, 10, DataSize::DoubleWord)?;
+        for ord in [
+            Ordering::Relaxed,
+            Ordering::Acquire,
+            Ordering::Release,
+            Ordering::AcqRel,
+            Ordering::SeqCst,
+        ] {
+            dm.atomic_rmw(8, DataSize::DoubleWord, ord, |v| v.wrapping_add(1))?;
+            dm.atomic_rmw(16, DataSize::Word, ord, |v| v.wrapping_add(1))?;
+        }
+        assert_eq!(dm.read(8, DataSize::DoubleWord, SignExtend::Zero)?, 15);
+        assert_eq!(dm.read(16, DataSize::Word, SignExtend::Zero)?, 5);
+
+        // Alignment and bounds errors
+        assert_eq!(
+            dm.atomic_rmw(2, DataSize::Word, Ordering::Relaxed, |v| v),
+            Err(AddrError::Misaligned {
+                addr: 2,
+                proper_align: 4
+            })
+        );
+        assert_eq!(
+            dm.atomic_rmw(4, DataSize::DoubleWord, Ordering::Relaxed, |v| v),
+            Err(AddrError::Misaligned {
+                addr: 4,
+                proper_align: 8
+            })
+        );
+        assert_eq!(
+            dm.atomic_rmw(32, DataSize::DoubleWord, Ordering::Relaxed, |v| v),
+            Err(AddrError::OutOfRange { addr: 32 })
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_subword_panics_without_mutation() -> Result<(), AddrError> {
+        let dm = DataMemory::new(16);
+        dm.write(0, 0x1122_3344_5566_7788, DataSize::DoubleWord)?;
+
+        for size in [DataSize::Byte, DataSize::HalfWord] {
+            assert!(
+                std::panic::catch_unwind(|| dm.atomic_read(0, size, Ordering::Relaxed)).is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(|| dm.atomic_write(0, 0, size, Ordering::Relaxed))
+                    .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(|| dm.atomic_rmw(0, size, Ordering::Relaxed, |_| 0))
+                    .is_err()
+            );
+        }
+
+        assert_eq!(
+            dm.read(0, DataSize::DoubleWord, SignExtend::Zero)?,
+            0x1122_3344_5566_7788
+        );
+
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_adjacent_writes_no_lost_updates() -> Result<(), AddrError> {
         let dm = DataMemory::new(16);
         // Miri can't handle 20k
@@ -973,6 +1100,38 @@ mod test {
         dm.read_into(12, &mut right)?;
         assert_eq!(left, expected_tail);
         assert_eq!(right, expected_tail);
+
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_atomic_rmw_no_lost_updates() -> Result<(), AddrError> {
+        let dm = DataMemory::new(16);
+        let iters: u64 = if cfg!(miri) { 50 } else { 20_000 };
+
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    for _ in 0..iters {
+                        dm.atomic_rmw(0, DataSize::Word, Ordering::AcqRel, |v| v.wrapping_add(1))
+                            .unwrap();
+                        dm.atomic_rmw(4, DataSize::Word, Ordering::AcqRel, |v| v.wrapping_add(2))
+                            .unwrap();
+                        dm.atomic_rmw(8, DataSize::DoubleWord, Ordering::SeqCst, |v| {
+                            v.wrapping_add(1)
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+
+        assert_eq!(dm.read(0, DataSize::Word, SignExtend::Zero)?, iters * 2);
+        assert_eq!(dm.read(4, DataSize::Word, SignExtend::Zero)?, iters * 4);
+        assert_eq!(
+            dm.read(8, DataSize::DoubleWord, SignExtend::Zero)?,
+            iters * 2
+        );
 
         Ok(())
     }
