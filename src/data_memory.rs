@@ -42,6 +42,10 @@ impl DataMemory {
         }
     }
 
+    pub fn end_addr(&self) -> u64 {
+        self.ram.len() as u64 * 8
+    }
+
     fn slot(&self, addr: u64, size: DataSize) -> Result<Slot, AddrError> {
         let index = addr as usize / 8;
         if index >= self.ram.len() {

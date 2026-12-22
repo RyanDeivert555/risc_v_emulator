@@ -13,6 +13,7 @@ use crate::{
 
 const SYS_SCRATCH_SIZE: usize = 4096;
 const PAGE_SIZE: u64 = 1 << 12;
+const STACK_GUARD: u64 = PAGE_SIZE;
 const MAX_FILENAME_LEN: usize = 4096;
 const THREAD_ID: u64 = 1;
 const ID: u64 = 1000;
@@ -24,6 +25,12 @@ struct ReservationSet {
 }
 
 #[derive(Debug)]
+struct ProgramBreak {
+    start: u64,
+    current: u64,
+}
+
+#[derive(Debug)]
 pub struct Cpu {
     instruction_memory: InstructionMemory,
     register_file: RegisterFile,
@@ -31,6 +38,7 @@ pub struct Cpu {
     data_memory: DataMemory,
     reservation_set: Option<ReservationSet>,
     syscall_context: SyscallContext,
+    brk: Option<ProgramBreak>,
     pc: u64,
 }
 
@@ -306,7 +314,13 @@ fn read_iovecs(dm: &DataMemory, addr: u64, count: i32) -> Result<Vec<(u64, u64)>
 }
 
 impl Cpu {
-    fn build(code: InstructionMemory, pc: u64, data_memory: DataMemory, initial_sp: u64) -> Self {
+    fn build(
+        code: InstructionMemory,
+        pc: u64,
+        data_memory: DataMemory,
+        initial_sp: u64,
+        brk: Option<ProgramBreak>,
+    ) -> Self {
         let mut register_file = RegisterFile::new();
         register_file.write(RegisterFile::STACK_PTR, initial_sp);
 
@@ -319,6 +333,7 @@ impl Cpu {
             data_memory,
             reservation_set: None,
             syscall_context: SyscallContext::new(),
+            brk,
             pc,
         }
     }
@@ -355,7 +370,13 @@ impl Cpu {
             .map_err(CpuCreationError::InvalidFlatBinary)?;
         let data_memory = DataMemory::new(ram_size);
 
-        Ok(Self::build(instruction_memory, pc, data_memory, ram_size))
+        Ok(Self::build(
+            instruction_memory,
+            pc,
+            data_memory,
+            ram_size,
+            None,
+        ))
     }
 
     pub fn from_flat_binary(bytes: &[u8], ram_size: u64) -> Result<Self, CpuCreationError> {
@@ -638,7 +659,7 @@ impl Cpu {
         data_memory: &DataMemory,
         ram_size: u64,
         entry_pc: u64,
-        max_vaddr: u64,
+        stack_floor: u64,
         phdr: Option<ProgramHeaderInfo>,
         args: &[&str],
     ) -> Result<u64, CpuCreationError> {
@@ -708,7 +729,7 @@ impl Cpu {
             .checked_next_multiple_of(8)
             .unwrap_or(!7);
         let stack_footprint = align_up_16(aligned_payload_bytes.saturating_add(table_size));
-        let min_sp = align_up_16(max_vaddr);
+        let min_sp = align_up_16(stack_floor);
         let required = align_up_16(min_sp.saturating_add(stack_footprint));
 
         if ram_size < required {
@@ -811,9 +832,18 @@ impl Cpu {
             phdr,
         } = Self::load_elf(elf, ram_size)?;
 
-        let initial_sp = Self::linux_stack(&dm, ram_size, entry_pc, max_vaddr, phdr, args)?;
+        let start_brk = max_vaddr
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(InvalidElfError::InvalidSegment)?;
 
-        Ok(Self::build(im, entry_pc, dm, initial_sp))
+        let initial_sp = Self::linux_stack(&dm, ram_size, entry_pc, start_brk, phdr, args)?;
+
+        let brk = ProgramBreak {
+            start: start_brk,
+            current: start_brk,
+        };
+
+        Ok(Self::build(im, entry_pc, dm, initial_sp, Some(brk)))
     }
 
     fn read_csr(&self, csr: u16) -> Option<u64> {
@@ -1061,7 +1091,34 @@ impl Cpu {
     }
 
     fn sys_brk(&mut self) -> Result<u64, ErrNo> {
-        todo!()
+        let Some(brk) = self.brk.as_mut() else {
+            return Err(ErrNo::ENOSYS);
+        };
+
+        let new_brk = self.register_file.read(RegisterFile::A0);
+        let old_brk = brk.current;
+
+        if new_brk == 0 || new_brk == old_brk || new_brk < brk.start {
+            return Ok(old_brk);
+        }
+
+        if new_brk > old_brk {
+            let sp = self.register_file.read(RegisterFile::STACK_PTR);
+            let limit = sp
+                .saturating_sub(STACK_GUARD)
+                .min(self.data_memory.end_addr());
+
+            if new_brk > limit {
+                return Ok(old_brk);
+            }
+
+            self.data_memory
+                .zero_bytes(old_brk, new_brk - old_brk)
+                .expect("brk growth bounds verified against data_memory.end_addr()");
+        }
+
+        brk.current = new_brk;
+        Ok(new_brk)
     }
 
     fn sys_ioctl(&mut self) -> Result<u64, ErrNo> {
@@ -2697,7 +2754,7 @@ mod rv64gc_elf_test {
         let cpu =
             Cpu::from_elf_with_args(&elf, required, &args).expect("exact required ram succeeds");
         let sp = cpu.register_file.read(RegisterFile::STACK_PTR);
-        assert_eq!(sp, 0x2010); // min_sp = align_up_16(0x2002)
+        assert_eq!(sp, 0x3000); // min_sp = align_up_16(0x2002)
         let auxv = auxv_from_stack(&cpu.data_memory, sp);
         assert_auxv_well_formed(&auxv);
         assert_eq!(auxv_get(&auxv, 3), 0x1040);
@@ -3008,8 +3065,8 @@ mod syscall_tests {
         cpu.register_file.write(RegisterFile::A7, SYS_EXIT_GROUP);
 
         let outcome = cpu.step();
-        // Assert against your step() return variant for exit_group(42)
-        let _ = outcome;
+
+        assert_eq!(outcome, Ok(ExecutionResult::Exit(42)));
     }
 
     #[test]
@@ -3159,5 +3216,209 @@ mod syscall_tests {
             ErrNo::ENOTDIR.to_syscall_ret()
         );
         assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [reg_fd, 0, 0, 0, 0, 0]), 0);
+    }
+
+    const SYS_BRK: u64 = 214;
+
+    /// Builds a minimal RV64 ET_EXEC ELF with a single `ecall` at `ECALL_PC` (`0x1000`).
+    fn make_elf_ecall_cpu(ram_size: u64, mem_size: u64) -> Cpu {
+        let code = ECALL_INSN.to_le_bytes();
+        let p_offset = 120u64; // 64-byte header + 56-byte program header
+        let mut elf = vec![0u8; p_offset as usize + code.len()];
+
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[0x12..0x14].copy_from_slice(&0xf3u16.to_le_bytes()); // EM_RISCV
+        elf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        elf[0x18..0x20].copy_from_slice(&ECALL_PC.to_le_bytes()); // e_entry
+        elf[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[0x34..0x36].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+        let ph = &mut elf[64..120];
+        ph[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        ph[0x04..0x08].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        ph[0x08..0x10].copy_from_slice(&p_offset.to_le_bytes());
+        ph[0x10..0x18].copy_from_slice(&ECALL_PC.to_le_bytes());
+        ph[0x18..0x20].copy_from_slice(&ECALL_PC.to_le_bytes());
+        ph[0x20..0x28].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        ph[0x28..0x30].copy_from_slice(&mem_size.to_le_bytes());
+        ph[0x30..0x38].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+
+        elf[p_offset as usize..].copy_from_slice(&code);
+        Cpu::from_elf(&elf, ram_size).unwrap()
+    }
+
+    fn assert_filled(dm: &DataMemory, addr: u64, len: usize, expected: u8) {
+        let mut buf = vec![0u8; len];
+        dm.read_into(addr, &mut buf).unwrap();
+        assert!(
+            buf.iter().all(|&b| b == expected),
+            "expected 0x{expected:02x} across 0x{addr:x}..0x{:x}",
+            addr + len as u64
+        );
+    }
+
+    #[test]
+    fn brk_flat_binary_returns_enosys() {
+        let mut cpu = make_ecall_cpu(64 * 1024);
+
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_BRK, [0, 0, 0, 0, 0, 0]),
+            ErrNo::ENOSYS.to_syscall_ret()
+        );
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_BRK, [0x4000, 0, 0, 0, 0, 0]),
+            ErrNo::ENOSYS.to_syscall_ret()
+        );
+    }
+
+    #[test]
+    fn brk_page_aligns_start_and_enforces_floor() {
+        // Unaligned max_vaddr (0x1004) rounds up to 0x2000
+        let mut cpu = make_elf_ecall_cpu(0x8000, 4);
+        let expected_start = 0x2000;
+        assert!(cpu.register_file.read(RegisterFile::STACK_PTR) >= expected_start);
+
+        // Query (0), values below start_brk, and equal to current all return start_brk
+        for req in [0, 1, ECALL_PC, expected_start - 1, expected_start] {
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_BRK, [req, 0, 0, 0, 0, 0]),
+                expected_start,
+                "unexpected result for brk(0x{req:x})"
+            );
+        }
+
+        // Already page-aligned max_vaddr (0x1000 + 0x1000 = 0x2000) stays at 0x2000
+        let mut aligned_cpu = make_elf_ecall_cpu(0x8000, PAGE_SIZE);
+        assert_eq!(
+            run_ecall(&mut aligned_cpu, SYS_BRK, [0, 0, 0, 0, 0, 0]),
+            0x2000
+        );
+    }
+
+    #[test]
+    fn brk_grow_zeroes_only_new_range_including_unaligned() {
+        let mut cpu = make_elf_ecall_cpu(0x8000, 4);
+        let start_brk = 0x2000;
+        let total_scratch = 0x400;
+
+        // Fill heap area and memory above new_brk with sentinel 0xAA
+        cpu.data_memory
+            .write_bytes(start_brk, &vec![0xAA; total_scratch])
+            .unwrap();
+
+        // First growth (unaligned): only [start_brk, first) may be zeroed
+        let first = start_brk + 17;
+        assert_eq!(run_ecall(&mut cpu, SYS_BRK, [first, 0, 0, 0, 0, 0]), first);
+        assert_filled(&cpu.data_memory, start_brk, 17, 0x00);
+        assert_filled(&cpu.data_memory, first, total_scratch - 17, 0xAA);
+
+        // Populate active heap, then grow again (unaligned across 8-byte slots)
+        cpu.data_memory
+            .write_bytes(start_brk, &vec![0x55; 17])
+            .unwrap();
+        let second = first + 23;
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_BRK, [second, 0, 0, 0, 0, 0]),
+            second
+        );
+        assert_filled(&cpu.data_memory, start_brk, 17, 0x55);
+        assert_filled(&cpu.data_memory, first, 23, 0x00);
+        assert_filled(&cpu.data_memory, second, total_scratch - 40, 0xAA);
+    }
+
+    #[test]
+    fn brk_shrink_rezeroes_on_regrow_and_ignores_low_sp() {
+        let mut cpu = make_elf_ecall_cpu(0x8000, 4);
+        let start_brk = 0x2000;
+        let high = start_brk + 0x200;
+        let mid = start_brk + 0x80;
+
+        assert_eq!(run_ecall(&mut cpu, SYS_BRK, [high, 0, 0, 0, 0, 0]), high);
+        cpu.data_memory
+            .write_bytes(start_brk, &vec![0xCC; 0x200])
+            .unwrap();
+
+        // Shrink to mid: keeps [start_brk, mid) intact
+        assert_eq!(run_ecall(&mut cpu, SYS_BRK, [mid, 0, 0, 0, 0, 0]), mid);
+        assert_filled(&cpu.data_memory, start_brk, 0x80, 0xCC);
+
+        // Below-floor request leaves break at mid
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_BRK, [start_brk - 1, 0, 0, 0, 0, 0]),
+            mid
+        );
+
+        // Regrow to high: preserves [start_brk, mid) and re-zeroes [mid, high)
+        assert_eq!(run_ecall(&mut cpu, SYS_BRK, [high, 0, 0, 0, 0, 0]), high);
+        assert_filled(&cpu.data_memory, start_brk, 0x80, 0xCC);
+        assert_filled(&cpu.data_memory, mid, 0x180, 0x00);
+
+        // sp < STACK_GUARD: saturating_sub yields limit = 0 so growth fails without wrapping,
+        // while shrinking still succeeds
+        cpu.register_file
+            .write(RegisterFile::STACK_PTR, STACK_GUARD - 16);
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_BRK, [high + 0x100, 0, 0, 0, 0, 0]),
+            high
+        );
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_BRK, [start_brk, 0, 0, 0, 0, 0]),
+            start_brk
+        );
+    }
+
+    #[test]
+    fn brk_enforces_stack_guard_and_ram_ceiling() {
+        let ram_size = 0x8000;
+        let mut cpu = make_elf_ecall_cpu(ram_size, 4);
+        let start_brk = 0x2000;
+        let sp = cpu.register_file.read(RegisterFile::STACK_PTR);
+        let limit = sp - STACK_GUARD;
+        let guard_len = STACK_GUARD as usize;
+
+        // Protect guard zone [limit, sp) with a sentinel
+        cpu.data_memory
+            .write_bytes(limit, &vec![0xDD; guard_len])
+            .unwrap();
+
+        // Past guard limit fails and leaves break unchanged
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_BRK, [limit + 1, 0, 0, 0, 0, 0]),
+            start_brk
+        );
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_BRK, [u64::MAX, 0, 0, 0, 0, 0]),
+            start_brk
+        );
+
+        // Exact guard limit succeeds; one byte past it still fails; guard bytes stay intact
+        assert_eq!(run_ecall(&mut cpu, SYS_BRK, [limit, 0, 0, 0, 0, 0]), limit);
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_BRK, [limit + 1, 0, 0, 0, 0, 0]),
+            limit
+        );
+        assert_filled(&cpu.data_memory, limit, guard_len, 0xDD);
+
+        // Push sp past RAM so end_addr() (bytes, not u64 slots) is the active ceiling
+        cpu.register_file
+            .write(RegisterFile::STACK_PTR, ram_size + 2 * STACK_GUARD);
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_BRK, [ram_size + 1, 0, 0, 0, 0, 0]),
+            limit
+        );
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_BRK, [ram_size, 0, 0, 0, 0, 0]),
+            ram_size
+        );
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_BRK, [ram_size + 1, 0, 0, 0, 0, 0]),
+            ram_size
+        );
     }
 }
