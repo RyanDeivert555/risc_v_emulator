@@ -19,40 +19,66 @@ pub enum SignExtend {
 pub enum AddrError {
     Misaligned { addr: u64, proper_align: usize },
     OutOfRange { addr: u64 },
+    PermissionDenied { addr: u64 },
 }
 
-struct Slot {
-    index: usize,
-    shift: u8,
-    mask: u64,
+bitflags::bitflags! {
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub struct Permissions: u8 {
+        const READ = 0x1;
+        const WRITE = 0x2;
+        const EXECUTE = 0x4;
+    }
 }
 
 #[derive(Debug)]
-pub struct DataMemory {
-    // We need the memory to have a higher alignment, and atomics for future threading
-    ram: Box<[AtomicU64]>,
+struct MemoryRegion {
+    start: u64,
+    end: u64,
+    permissions: Permissions,
+    memory: Vec<AtomicU64>,
 }
 
-impl DataMemory {
-    pub fn new(ram_size: u64) -> Self {
-        let count = (ram_size as usize).div_ceil(std::mem::size_of::<u64>());
+impl MemoryRegion {
+    fn new(start: u64, size: u64, permissions: Permissions) -> Self {
+        assert!(
+            size > 0 && size.is_multiple_of(8),
+            "region size must be a non-zero multiple of 8"
+        );
 
-        Self {
-            ram: (0..count).map(|_| AtomicU64::default()).collect(),
-        }
+        let count = (size / 8) as usize;
+        let memory = (0..count).map(|_| AtomicU64::default()).collect();
+
+        Self::from_memory(start, permissions, memory)
     }
 
-    pub fn end_addr(&self) -> u64 {
-        self.ram.len() as u64 * 8
+    fn from_memory(start: u64, permissions: Permissions, memory: Vec<AtomicU64>) -> Self {
+        assert!(
+            start.is_multiple_of(8),
+            "region start must be 8-byte aligned"
+        );
+        assert!(!memory.is_empty(), "region cannot be empty");
+
+        let byte_len = (memory.len() as u64)
+            .checked_mul(8)
+            .expect("region byte length overflow");
+        let end = start.checked_add(byte_len).expect("region end overflow");
+
+        Self {
+            start,
+            end,
+            permissions,
+            memory,
+        }
     }
 
     fn slot(&self, addr: u64, size: DataSize) -> Result<Slot, AddrError> {
-        let index = addr as usize / 8;
-        if index >= self.ram.len() {
+        if !(self.start..self.end).contains(&addr) {
             return Err(AddrError::OutOfRange { addr });
         }
+        let index = (addr - self.start) as usize / 8;
 
-        let shift = ((addr % 8) * 8) as u8;
+        let shift = (((addr - self.start) % 8) * 8) as u8;
 
         let mask = match size {
             DataSize::Byte => 0xff,
@@ -76,20 +102,285 @@ impl DataMemory {
     }
 
     fn check_range(&self, addr: u64, len: u64) -> Result<(), AddrError> {
-        let byte_len = (self.ram.len() * std::mem::size_of::<u64>()) as u64;
-        let end = addr
-            .checked_add(len as _)
+        let start = addr;
+        let end = start
+            .checked_add(len)
             .ok_or(AddrError::OutOfRange { addr })?;
 
-        if end > byte_len {
-            Err(AddrError::OutOfRange { addr })
-        } else {
+        if start >= self.start && end <= self.end {
             Ok(())
+        } else {
+            Err(AddrError::OutOfRange { addr })
         }
     }
 
-    pub fn check_aligned_access(&self, addr: u64, size: DataSize) -> Result<(), AddrError> {
-        self.aligned_slot(addr, size).map(|_| ())
+    fn check_aligned_access(
+        &self,
+        addr: u64,
+        size: DataSize,
+        permissions: Permissions,
+    ) -> Result<(), AddrError> {
+        self.aligned_slot(addr, size)
+            .and_then(|_| self.check_permissions(addr, permissions))
+    }
+
+    fn check_permissions(&self, addr: u64, permissions: Permissions) -> Result<(), AddrError> {
+        if self.permissions.contains(permissions) {
+            Ok(())
+        } else {
+            Err(AddrError::PermissionDenied { addr })
+        }
+    }
+
+    fn write_bytes(&self, addr: u64, src: &[u8]) -> Result<(), AddrError> {
+        self.check_range(addr, src.len() as _)?;
+
+        let mut done = 0;
+        while done < src.len() {
+            let cur = (addr - self.start) + done as u64;
+            let index = (cur / 8) as usize;
+            let byte_offset = (cur % 8) as usize;
+            let take = (src.len() - done).min(8 - byte_offset);
+
+            if take == 8 {
+                let word = u64::from_le_bytes(src[done..done + 8].try_into().unwrap());
+                self.memory[index].store(word, Ordering::Relaxed);
+            } else {
+                self.memory[index].update(Ordering::Relaxed, Ordering::Relaxed, |raw| {
+                    let mut bytes = raw.to_le_bytes();
+                    bytes[byte_offset..byte_offset + take].copy_from_slice(&src[done..done + take]);
+                    u64::from_le_bytes(bytes)
+                });
+            }
+
+            done += take;
+        }
+
+        Ok(())
+    }
+
+    fn zero_bytes(&self, addr: u64, len: u64) -> Result<(), AddrError> {
+        self.check_range(addr, len)?;
+
+        let mut done = 0;
+        while done < len {
+            let cur = (addr - self.start) + done;
+            let index = (cur / 8) as usize;
+            let byte_offset = (cur % 8) as usize;
+            let take = (len - done).min(8 - byte_offset as u64) as usize;
+
+            if take == 8 {
+                self.memory[index].store(0, Ordering::Relaxed);
+            } else {
+                self.memory[index].update(Ordering::Relaxed, Ordering::Relaxed, |raw| {
+                    let mut bytes = raw.to_le_bytes();
+                    bytes[byte_offset..byte_offset + take].fill(0);
+                    u64::from_le_bytes(bytes)
+                });
+            }
+
+            done += take as u64;
+        }
+
+        Ok(())
+    }
+
+    fn read_into(&self, addr: u64, dest: &mut [u8]) -> Result<(), AddrError> {
+        self.check_range(addr, dest.len() as _)?;
+
+        let mut done = 0;
+        while done < dest.len() {
+            let cur = (addr - self.start) + done as u64;
+            let index = (cur / 8) as usize;
+            let byte_offset = (cur % 8) as usize;
+            let take = (dest.len() - done).min(8 - byte_offset);
+
+            let bytes = self.memory[index].load(Ordering::Relaxed).to_le_bytes();
+            dest[done..done + take].copy_from_slice(&bytes[byte_offset..byte_offset + take]);
+            done += take;
+        }
+
+        Ok(())
+    }
+
+    fn atomic_read(&self, addr: u64, size: DataSize, ordering: Ordering) -> Result<u64, AddrError> {
+        let slot = self.aligned_slot(addr, size)?;
+        self.check_permissions(addr, Permissions::READ)?;
+
+        let ordering = match ordering {
+            Ordering::Release => Ordering::Relaxed,
+            Ordering::AcqRel => Ordering::Acquire,
+            other => other,
+        };
+
+        let raw = (self.memory[slot.index].load(ordering) >> slot.shift) & slot.mask;
+
+        // LR always sign extends
+        Ok(match size {
+            DataSize::Word => raw as u32 as i32 as i64 as u64,
+            DataSize::DoubleWord => raw,
+            _ => unreachable!(),
+        })
+    }
+
+    fn atomic_write(
+        &self,
+        addr: u64,
+        data: u64,
+        size: DataSize,
+        ordering: Ordering,
+    ) -> Result<(), AddrError> {
+        let slot = self.aligned_slot(addr, size)?;
+        self.check_permissions(addr, Permissions::WRITE)?;
+
+        let ordering = match ordering {
+            Ordering::Acquire => Ordering::Relaxed,
+            Ordering::AcqRel => Ordering::Release,
+            other => other,
+        };
+
+        match size {
+            DataSize::DoubleWord => self.memory[slot.index].store(data, ordering),
+            DataSize::Word => {
+                self.memory[slot.index].update(ordering, Ordering::Relaxed, |raw| {
+                    (raw & !(slot.mask << slot.shift)) | ((data & slot.mask) << slot.shift)
+                });
+            }
+            _ => unreachable!(),
+        }
+
+        Ok(())
+    }
+
+    fn atomic_rmw(
+        &self,
+        addr: u64,
+        size: DataSize,
+        ordering: Ordering,
+        mut op: impl FnMut(u64) -> u64,
+    ) -> Result<u64, AddrError> {
+        let slot = self.aligned_slot(addr, size)?;
+        self.check_permissions(addr, Permissions::READ | Permissions::WRITE)?;
+        let fetch_order = match ordering {
+            Ordering::Release => Ordering::Relaxed,
+            Ordering::AcqRel => Ordering::Acquire,
+            other => other,
+        };
+
+        let prev_word = self.memory[slot.index].update(ordering, fetch_order, |raw| {
+            let old = (raw >> slot.shift) & slot.mask;
+            let new = op(old) & slot.mask;
+
+            (raw & !(slot.mask << slot.shift)) | (new << slot.shift)
+        });
+
+        let old = (prev_word >> slot.shift) & slot.mask;
+
+        Ok(match size {
+            DataSize::Word => (old as i32 as i64).cast_unsigned(),
+            DataSize::DoubleWord => old,
+            _ => unreachable!(),
+        })
+    }
+}
+
+struct Slot {
+    index: usize,
+    shift: u8,
+    mask: u64,
+}
+
+#[derive(Debug)]
+pub struct DataMemory {
+    regions: Vec<MemoryRegion>,
+}
+
+impl DataMemory {
+    pub fn new(ram_size: u64) -> Self {
+        let count = (ram_size as usize).div_ceil(std::mem::size_of::<u64>());
+        let regions = if count == 0 {
+            Vec::new()
+        } else {
+            vec![MemoryRegion::new(
+                0,
+                count as u64 * 8,
+                Permissions::READ | Permissions::WRITE,
+            )]
+        };
+
+        Self { regions }
+    }
+
+    fn get_region(&self, addr: u64) -> Result<&MemoryRegion, AddrError> {
+        let partition = self.regions.partition_point(|r| r.end <= addr);
+
+        self.regions
+            .get(partition)
+            .filter(|r| r.start <= addr)
+            .ok_or(AddrError::OutOfRange { addr })
+    }
+
+    fn get_regions(
+        &self,
+        addr: u64,
+        len: u64,
+        permissions: Permissions,
+    ) -> Result<&[MemoryRegion], AddrError> {
+        let partition = self.regions.partition_point(|r| r.end <= addr);
+        if len == 0 {
+            let in_region = self.regions.get(partition).is_some_and(|r| r.start <= addr);
+            let at_region_end = partition > 0 && self.regions[partition - 1].end == addr;
+
+            return if in_region || at_region_end {
+                Ok(&[])
+            } else {
+                Err(AddrError::OutOfRange { addr })
+            };
+        }
+
+        let potential_regions = &self.regions[partition..];
+
+        let end = addr
+            .checked_add(len)
+            .ok_or(AddrError::OutOfRange { addr })?;
+        let mut cursor = addr;
+        let mut index = 0usize;
+        while cursor < end {
+            let region = potential_regions
+                .get(index)
+                .ok_or(AddrError::OutOfRange { addr })?;
+
+            if region.start > cursor {
+                return Err(AddrError::OutOfRange { addr });
+            }
+            if !region.permissions.contains(permissions) {
+                return Err(AddrError::PermissionDenied { addr });
+            }
+
+            index += 1;
+            cursor = region.end;
+        }
+
+        Ok(&potential_regions[..index])
+    }
+
+    pub fn check_range(
+        &self,
+        addr: u64,
+        len: u64,
+        permissions: Permissions,
+    ) -> Result<(), AddrError> {
+        self.get_regions(addr, len, permissions).map(|_| ())
+    }
+
+    pub fn check_aligned_access(
+        &self,
+        addr: u64,
+        size: DataSize,
+        permissions: Permissions,
+    ) -> Result<(), AddrError> {
+        self.get_region(addr)
+            .and_then(|r| r.check_aligned_access(addr, size, permissions))
     }
 
     pub fn read(&self, addr: u64, size: DataSize, extend: SignExtend) -> Result<u64, AddrError> {
@@ -114,26 +405,15 @@ impl DataMemory {
     }
 
     pub fn write_bytes(&self, addr: u64, src: &[u8]) -> Result<(), AddrError> {
-        self.check_range(addr, src.len() as _)?;
+        let regions = self.get_regions(addr, src.len() as _, Permissions::WRITE)?;
 
         let mut done = 0;
-        while done < src.len() {
-            let cur = addr + done as u64;
-            let index = (cur / 8) as usize;
-            let byte_offset = (cur % 8) as usize;
-            let take = (src.len() - done).min(8 - byte_offset);
+        for region in regions {
+            let curr = addr + done as u64;
+            let remaining_src = (src.len() - done) as u64;
+            let take = remaining_src.min(region.end - curr) as usize;
 
-            if take == 8 {
-                let word = u64::from_le_bytes(src[done..done + 8].try_into().unwrap());
-                self.ram[index].store(word, Ordering::Relaxed);
-            } else {
-                self.ram[index].update(Ordering::Relaxed, Ordering::Relaxed, |raw| {
-                    let mut bytes = raw.to_le_bytes();
-                    bytes[byte_offset..byte_offset + take].copy_from_slice(&src[done..done + take]);
-                    u64::from_le_bytes(bytes)
-                });
-            }
-
+            region.write_bytes(curr, &src[done..done + take])?;
             done += take;
         }
 
@@ -141,43 +421,31 @@ impl DataMemory {
     }
 
     pub fn zero_bytes(&self, addr: u64, len: u64) -> Result<(), AddrError> {
-        self.check_range(addr, len)?;
+        let regions = self.get_regions(addr, len, Permissions::WRITE)?;
 
         let mut done = 0;
-        while done < len {
-            let cur = addr + done;
-            let index = (cur / 8) as usize;
-            let byte_offset = (cur % 8) as usize;
-            let take = (len - done).min(8 - byte_offset as u64) as usize;
+        for region in regions {
+            let curr = addr + done;
+            let remaining_src = len - done;
+            let take = remaining_src.min(region.end - curr);
 
-            if take == 8 {
-                self.ram[index].store(0, Ordering::Relaxed);
-            } else {
-                self.ram[index].update(Ordering::Relaxed, Ordering::Relaxed, |raw| {
-                    let mut bytes = raw.to_le_bytes();
-                    bytes[byte_offset..byte_offset + take].fill(0);
-                    u64::from_le_bytes(bytes)
-                });
-            }
-
-            done += take as u64;
+            region.zero_bytes(curr, take)?;
+            done += take;
         }
 
         Ok(())
     }
 
     pub fn read_into(&self, addr: u64, dest: &mut [u8]) -> Result<(), AddrError> {
-        self.check_range(addr, dest.len() as _)?;
+        let regions = self.get_regions(addr, dest.len() as _, Permissions::READ)?;
 
         let mut done = 0;
-        while done < dest.len() {
-            let cur = addr + done as u64;
-            let index = (cur / 8) as usize;
-            let byte_offset = (cur % 8) as usize;
-            let take = (dest.len() - done).min(8 - byte_offset);
+        for region in regions {
+            let curr = addr + done as u64;
+            let remaining_src = (dest.len() - done) as u64;
+            let take = remaining_src.min(region.end - curr) as usize;
 
-            let bytes = self.ram[index].load(Ordering::Relaxed).to_le_bytes();
-            dest[done..done + take].copy_from_slice(&bytes[byte_offset..byte_offset + take]);
+            region.read_into(curr, &mut dest[done..done + take])?;
             done += take;
         }
 
@@ -190,22 +458,8 @@ impl DataMemory {
         size: DataSize,
         ordering: Ordering,
     ) -> Result<u64, AddrError> {
-        let slot = self.aligned_slot(addr, size)?;
-
-        let ordering = match ordering {
-            Ordering::Release => Ordering::Relaxed,
-            Ordering::AcqRel => Ordering::Acquire,
-            other => other,
-        };
-
-        let raw = (self.ram[slot.index].load(ordering) >> slot.shift) & slot.mask;
-
-        // LR always sign extends
-        Ok(match size {
-            DataSize::Word => raw as u32 as i32 as i64 as u64,
-            DataSize::DoubleWord => raw,
-            _ => unreachable!(),
-        })
+        self.get_region(addr)
+            .and_then(|r| r.atomic_read(addr, size, ordering))
     }
 
     pub fn atomic_write(
@@ -215,25 +469,8 @@ impl DataMemory {
         size: DataSize,
         ordering: Ordering,
     ) -> Result<(), AddrError> {
-        let slot = self.aligned_slot(addr, size)?;
-
-        let ordering = match ordering {
-            Ordering::Acquire => Ordering::Relaxed,
-            Ordering::AcqRel => Ordering::Release,
-            other => other,
-        };
-
-        match size {
-            DataSize::DoubleWord => self.ram[slot.index].store(data, ordering),
-            DataSize::Word => {
-                self.ram[slot.index].update(ordering, Ordering::Relaxed, |raw| {
-                    (raw & !(slot.mask << slot.shift)) | ((data & slot.mask) << slot.shift)
-                });
-            }
-            _ => unreachable!(),
-        }
-
-        Ok(())
+        self.get_region(addr)
+            .and_then(|r| r.atomic_write(addr, data, size, ordering))
     }
 
     pub fn atomic_rmw(
@@ -241,29 +478,29 @@ impl DataMemory {
         addr: u64,
         size: DataSize,
         ordering: Ordering,
-        mut op: impl FnMut(u64) -> u64,
+        op: impl FnMut(u64) -> u64,
     ) -> Result<u64, AddrError> {
-        let slot = self.aligned_slot(addr, size)?;
-        let fetch_order = match ordering {
-            Ordering::Release => Ordering::Relaxed,
-            Ordering::AcqRel => Ordering::Acquire,
-            other => other,
-        };
+        self.get_region(addr)
+            .and_then(|r| r.atomic_rmw(addr, size, ordering, op))
+    }
 
-        let prev_word = self.ram[slot.index].update(ordering, fetch_order, |raw| {
-            let old = (raw >> slot.shift) & slot.mask;
-            let new = op(old) & slot.mask;
+    #[cfg(test)]
+    pub fn set_test_regions(&mut self, regions: Vec<(u64, u64, Permissions)>) {
+        self.regions = regions
+            .into_iter()
+            .map(|(start, size, perms)| MemoryRegion::new(start, size, perms))
+            .collect();
+    }
 
-            (raw & !(slot.mask << slot.shift)) | (new << slot.shift)
-        });
-
-        let old = (prev_word >> slot.shift) & slot.mask;
-
-        Ok(match size {
-            DataSize::Word => (old as i32 as i64).cast_unsigned(),
-            DataSize::DoubleWord => old,
-            _ => unreachable!(),
-        })
+    #[cfg(test)]
+    pub fn set_permissions(&mut self, addr: u64, permissions: Permissions) {
+        let idx = self.regions.partition_point(|r| r.end <= addr);
+        let region = self
+            .regions
+            .get_mut(idx)
+            .filter(|r| r.start <= addr)
+            .expect("address not in any region");
+        region.permissions = permissions;
     }
 }
 
@@ -736,6 +973,301 @@ mod test {
         dm.read_into(12, &mut right)?;
         assert_eq!(left, expected_tail);
         assert_eq!(right, expected_tail);
+
+        Ok(())
+    }
+
+    #[test]
+    fn empty_data_memory_rejects_all_accesses() {
+        let dm = DataMemory::new(0);
+
+        assert_eq!(
+            dm.read(0, DataSize::Byte, SignExtend::Zero),
+            Err(AddrError::OutOfRange { addr: 0 })
+        );
+        assert_eq!(
+            dm.write(0, 1, DataSize::Byte),
+            Err(AddrError::OutOfRange { addr: 0 })
+        );
+        assert_eq!(
+            dm.write_bytes(0, &[]),
+            Err(AddrError::OutOfRange { addr: 0 })
+        );
+        assert_eq!(dm.zero_bytes(0, 0), Err(AddrError::OutOfRange { addr: 0 }));
+        assert_eq!(
+            dm.read_into(0, &mut []),
+            Err(AddrError::OutOfRange { addr: 0 })
+        );
+        assert_eq!(
+            dm.check_range(0, 0, Permissions::READ),
+            Err(AddrError::OutOfRange { addr: 0 })
+        );
+        assert_eq!(
+            dm.check_range(0, 1, Permissions::READ),
+            Err(AddrError::OutOfRange { addr: 0 })
+        );
+        assert_eq!(
+            dm.check_aligned_access(0, DataSize::Word, Permissions::READ),
+            Err(AddrError::OutOfRange { addr: 0 })
+        );
+        assert_eq!(
+            dm.atomic_read(0, DataSize::Word, Ordering::Relaxed),
+            Err(AddrError::OutOfRange { addr: 0 })
+        );
+        assert_eq!(
+            dm.atomic_write(0, 0, DataSize::Word, Ordering::Relaxed),
+            Err(AddrError::OutOfRange { addr: 0 })
+        );
+        assert_eq!(
+            dm.atomic_rmw(0, DataSize::Word, Ordering::Relaxed, |v| v),
+            Err(AddrError::OutOfRange { addr: 0 })
+        );
+    }
+
+    #[test]
+    fn multi_region_seam_and_gap() -> Result<(), AddrError> {
+        let dm = DataMemory {
+            regions: vec![
+                MemoryRegion::new(0x100, 0x10, Permissions::READ | Permissions::WRITE),
+                MemoryRegion::new(0x110, 0x10, Permissions::READ | Permissions::WRITE),
+                // Gap at [0x120, 0x130)
+                MemoryRegion::new(0x130, 0x10, Permissions::READ),
+            ],
+        };
+
+        // Before the first region
+        assert_eq!(
+            dm.check_range(0x0ff, 1, Permissions::READ),
+            Err(AddrError::OutOfRange { addr: 0x0ff })
+        );
+        assert_eq!(
+            dm.check_range(0x0ff, 0, Permissions::READ),
+            Err(AddrError::OutOfRange { addr: 0x0ff })
+        );
+        assert_eq!(
+            dm.check_range(0x0ff, 2, Permissions::READ),
+            Err(AddrError::OutOfRange { addr: 0x0ff })
+        );
+        assert_eq!(dm.check_range(0x100, 0, Permissions::READ), Ok(()));
+
+        // Bulk + unaligned scalar ops crossing seam at 0x110
+        dm.write_bytes(0x10c, &[1, 2, 3, 4, 5, 6, 7, 8])?;
+        assert_eq!(
+            dm.read(0x10e, DataSize::Word, SignExtend::Zero)?,
+            0x0605_0403
+        );
+
+        dm.write(0x10e, 0xdead_beef, DataSize::Word)?;
+        assert_eq!(
+            dm.read(0x10e, DataSize::Word, SignExtend::Zero)?,
+            0xdead_beef
+        );
+        assert_eq!(
+            dm.read(0x10c, DataSize::HalfWord, SignExtend::Zero)?,
+            0x0201
+        );
+        assert_eq!(
+            dm.read(0x112, DataSize::HalfWord, SignExtend::Zero)?,
+            0x0807
+        );
+
+        dm.zero_bytes(0x10d, 6)?;
+        let mut out = [0u8; 8];
+        dm.read_into(0x10c, &mut out)?;
+        assert_eq!(out, [1, 0, 0, 0, 0, 0, 0, 8]);
+
+        // Gap boundaries (0x120 is a valid zero-length region end, but not readable)
+        assert_eq!(dm.check_range(0x120, 0, Permissions::READ), Ok(()));
+        assert_eq!(
+            dm.check_range(0x128, 0, Permissions::READ),
+            Err(AddrError::OutOfRange { addr: 0x128 })
+        );
+        assert_eq!(
+            dm.read(0x120, DataSize::Byte, SignExtend::Zero),
+            Err(AddrError::OutOfRange { addr: 0x120 })
+        );
+
+        // Spanning into or out of a gap fails without partial mutation
+        dm.write_bytes(0x11c, &[0xaa; 4])?;
+        assert_eq!(
+            dm.write_bytes(0x11c, &[0x11; 8]),
+            Err(AddrError::OutOfRange { addr: 0x11c })
+        );
+        assert_eq!(
+            dm.zero_bytes(0x11c, 8),
+            Err(AddrError::OutOfRange { addr: 0x11c })
+        );
+        let mut tail = [0u8; 4];
+        dm.read_into(0x11c, &mut tail)?;
+        assert_eq!(tail, [0xaa; 4]);
+
+        assert_eq!(
+            dm.read_into(0x12c, &mut [0u8; 8]),
+            Err(AddrError::OutOfRange { addr: 0x12c })
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn region_permissions_and_cross_permission_failures() -> Result<(), AddrError> {
+        let rw = MemoryRegion::new(0x00, 0x10, Permissions::READ | Permissions::WRITE);
+        let ro = MemoryRegion::new(0x10, 0x10, Permissions::READ);
+        ro.write_bytes(0x10, &[0xde, 0xad, 0xbe, 0xef])?;
+        let wo = MemoryRegion::new(0x20, 0x10, Permissions::WRITE);
+        let none = MemoryRegion::new(0x30, 0x10, Permissions::empty());
+        let exec = MemoryRegion::new(0x40, 0x10, Permissions::EXECUTE);
+
+        let dm = DataMemory {
+            regions: vec![rw, ro, wo, none, exec],
+        };
+
+        // Read-only region
+        assert_eq!(
+            dm.read(0x10, DataSize::Word, SignExtend::Zero)?,
+            0xefbe_adde
+        );
+        assert_eq!(
+            dm.atomic_read(0x10, DataSize::Word, Ordering::Acquire)?,
+            0xffff_ffff_efbe_adde
+        );
+        assert_eq!(
+            dm.write(0x10, 0, DataSize::Byte),
+            Err(AddrError::PermissionDenied { addr: 0x10 })
+        );
+        assert_eq!(
+            dm.write_bytes(0x10, &[1, 2]),
+            Err(AddrError::PermissionDenied { addr: 0x10 })
+        );
+        assert_eq!(
+            dm.zero_bytes(0x10, 4),
+            Err(AddrError::PermissionDenied { addr: 0x10 })
+        );
+        assert_eq!(
+            dm.atomic_write(0x10, 0, DataSize::Word, Ordering::Release),
+            Err(AddrError::PermissionDenied { addr: 0x10 })
+        );
+        assert_eq!(
+            dm.atomic_rmw(0x10, DataSize::Word, Ordering::AcqRel, |v| v + 1),
+            Err(AddrError::PermissionDenied { addr: 0x10 })
+        );
+        assert_eq!(
+            dm.check_aligned_access(0x10, DataSize::Word, Permissions::READ),
+            Ok(())
+        );
+        assert_eq!(
+            dm.check_aligned_access(0x10, DataSize::Word, Permissions::WRITE),
+            Err(AddrError::PermissionDenied { addr: 0x10 })
+        );
+        assert_eq!(
+            dm.read(0x10, DataSize::Word, SignExtend::Zero)?,
+            0xefbe_adde
+        );
+
+        // Write-only region
+        dm.write(0x20, 0x1234_5678, DataSize::Word)?;
+        dm.atomic_write(0x24, 0x42, DataSize::Word, Ordering::Release)?;
+        assert_eq!(
+            dm.read(0x20, DataSize::Word, SignExtend::Zero),
+            Err(AddrError::PermissionDenied { addr: 0x20 })
+        );
+        assert_eq!(
+            dm.read_into(0x20, &mut [0u8; 4]),
+            Err(AddrError::PermissionDenied { addr: 0x20 })
+        );
+        assert_eq!(
+            dm.atomic_read(0x24, DataSize::Word, Ordering::Acquire),
+            Err(AddrError::PermissionDenied { addr: 0x24 })
+        );
+        assert_eq!(
+            dm.atomic_rmw(0x24, DataSize::Word, Ordering::AcqRel, |v| v + 1),
+            Err(AddrError::PermissionDenied { addr: 0x24 })
+        );
+        assert_eq!(
+            dm.check_aligned_access(0x20, DataSize::Word, Permissions::WRITE),
+            Ok(())
+        );
+        assert_eq!(
+            dm.check_aligned_access(0x20, DataSize::Word, Permissions::READ),
+            Err(AddrError::PermissionDenied { addr: 0x20 })
+        );
+        let mut raw = [0u8; 8];
+        dm.regions[2].read_into(0x20, &mut raw)?;
+        assert_eq!(
+            u32::from_le_bytes(raw[..4].try_into().unwrap()),
+            0x1234_5678
+        );
+        assert_eq!(u32::from_le_bytes(raw[4..].try_into().unwrap()), 0x42);
+
+        // PROT_NONE (empty permissions); zero-length check only verifies bounds
+        assert_eq!(dm.check_range(0x30, 0, Permissions::READ), Ok(()));
+        assert_eq!(
+            dm.check_range(0x30, 1, Permissions::READ),
+            Err(AddrError::PermissionDenied { addr: 0x30 })
+        );
+        assert_eq!(
+            dm.check_range(0x30, 1, Permissions::WRITE),
+            Err(AddrError::PermissionDenied { addr: 0x30 })
+        );
+        assert_eq!(
+            dm.read(0x30, DataSize::Byte, SignExtend::Zero),
+            Err(AddrError::PermissionDenied { addr: 0x30 })
+        );
+        assert_eq!(
+            dm.write(0x30, 0, DataSize::Byte),
+            Err(AddrError::PermissionDenied { addr: 0x30 })
+        );
+
+        // EXECUTE permission
+        assert_eq!(dm.check_range(0x40, 8, Permissions::EXECUTE), Ok(()));
+        assert_eq!(
+            dm.check_range(0x00, 8, Permissions::EXECUTE),
+            Err(AddrError::PermissionDenied { addr: 0x00 })
+        );
+
+        // Crossing RW -> R fails without partial mutation
+        dm.write_bytes(0x0c, &[0xaa; 4])?;
+        assert_eq!(dm.check_range(0x0c, 8, Permissions::READ), Ok(()));
+        assert_eq!(
+            dm.check_range(0x0c, 8, Permissions::WRITE),
+            Err(AddrError::PermissionDenied { addr: 0x0c })
+        );
+        assert_eq!(
+            dm.write_bytes(0x0c, &[0x99; 8]),
+            Err(AddrError::PermissionDenied { addr: 0x0c })
+        );
+        assert_eq!(
+            dm.zero_bytes(0x0c, 8),
+            Err(AddrError::PermissionDenied { addr: 0x0c })
+        );
+        let mut kept = [0u8; 4];
+        dm.read_into(0x0c, &mut kept)?;
+        assert_eq!(kept, [0xaa; 4]);
+
+        // Crossing R -> W fails without touching caller buffer
+        let mut buf = [0xcc; 8];
+        assert_eq!(
+            dm.read_into(0x1c, &mut buf),
+            Err(AddrError::PermissionDenied { addr: 0x1c })
+        );
+        assert_eq!(buf, [0xcc; 8]);
+        assert_eq!(
+            dm.write_bytes(0x1c, &[0x77; 8]),
+            Err(AddrError::PermissionDenied { addr: 0x1c })
+        );
+
+        // Precedence: OOB beats alignment; alignment beats permission
+        assert_eq!(
+            dm.check_aligned_access(0x52, DataSize::Word, Permissions::WRITE),
+            Err(AddrError::OutOfRange { addr: 0x52 })
+        );
+        assert_eq!(
+            dm.check_aligned_access(0x12, DataSize::Word, Permissions::WRITE),
+            Err(AddrError::Misaligned {
+                addr: 0x12,
+                proper_align: 4
+            })
+        );
 
         Ok(())
     }

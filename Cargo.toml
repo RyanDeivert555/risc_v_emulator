@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+bitflags = "2.13.2"
 ieee-apsqrt = "0.1.1"
 rustc_apfloat = "0.2.3"
 

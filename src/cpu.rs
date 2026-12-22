@@ -1,7 +1,7 @@
 use std::{io::SeekFrom, path::PathBuf};
 
 use crate::{
-    data_memory::{AddrError, DataMemory, DataSize, SignExtend},
+    data_memory::{AddrError, DataMemory, DataSize, Permissions, SignExtend},
     fpu::{FloatSize, Fpu},
     instruction_memory::{
         AluOp, AmoOp, CodeSegment, Condition, CsrOp, CsrSource, FetchError, Instruction,
@@ -28,6 +28,7 @@ struct ReservationSet {
 struct ProgramBreak {
     start: u64,
     current: u64,
+    limit: u64,
 }
 
 #[derive(Debug)]
@@ -67,9 +68,12 @@ impl std::fmt::Display for CpuStepError {
             }
             Self::DataMemory(AddrError::Misaligned { addr, proper_align }) => write!(
                 f,
-                "misaligned memory access at address {:x} needs an alignment of {}",
+                "misaligned memory access at address 0x{:x} needs an alignment of {}",
                 addr, proper_align
             ),
+            Self::DataMemory(AddrError::PermissionDenied { addr }) => {
+                write!(f, "access permission denied at address 0x{:x}", addr,)
+            }
             Self::UnsupportedSyscall(sys) => write!(f, "unsupported or invalid syscall: {}", sys),
         }
     }
@@ -841,6 +845,7 @@ impl Cpu {
         let brk = ProgramBreak {
             start: start_brk,
             current: start_brk,
+            limit: ram_size,
         };
 
         Ok(Self::build(im, entry_pc, dm, initial_sp, Some(brk)))
@@ -960,7 +965,7 @@ impl Cpu {
 
         let clamped_len = count.min(scratch.len() as _) as usize;
         self.data_memory
-            .read_into(addr, &mut scratch[..clamped_len])
+            .check_range(addr, clamped_len as _, Permissions::WRITE)
             .map_err(|_| ErrNo::EFAULT)?;
         let bytes_read = self.syscall_context.read(fd, &mut scratch[..clamped_len])?;
         self.data_memory
@@ -1011,6 +1016,11 @@ impl Cpu {
                 while offset < len {
                     let chunk_len = (len - offset).min(scratch.len() as u64) as usize;
                     let dest = base.checked_add(offset).ok_or(ErrNo::EFAULT)?;
+
+                    self.data_memory
+                        .check_range(dest, chunk_len as _, Permissions::WRITE)
+                        .map_err(|_| ErrNo::EFAULT)?;
+
                     let n = self.syscall_context.read(fd, &mut scratch[..chunk_len])?;
                     if n == 0 {
                         return Ok(());
@@ -1104,9 +1114,7 @@ impl Cpu {
 
         if new_brk > old_brk {
             let sp = self.register_file.read(RegisterFile::STACK_PTR);
-            let limit = sp
-                .saturating_sub(STACK_GUARD)
-                .min(self.data_memory.end_addr());
+            let limit = sp.saturating_sub(STACK_GUARD).min(brk.limit);
 
             if new_brk > limit {
                 return Ok(old_brk);
@@ -1114,7 +1122,7 @@ impl Cpu {
 
             self.data_memory
                 .zero_bytes(old_brk, new_brk - old_brk)
-                .expect("brk growth bounds verified against data_memory.end_addr()");
+                .expect("brk growth bounds verified against brk.limit");
         }
 
         brk.current = new_brk;
@@ -1541,7 +1549,8 @@ impl Cpu {
                 let addr = self.register_file.read(rs1);
                 let value = self.register_file.read(rs2);
 
-                self.data_memory.check_aligned_access(addr, size)?;
+                self.data_memory
+                    .check_aligned_access(addr, size, Permissions::WRITE)?;
 
                 let new_reservation = ReservationSet { addr, size };
 
@@ -2014,7 +2023,6 @@ mod test {
             csrrs(7, CSR_FCSR, 0), // x7 = (5 << 5) | 0x1f = 0xbf
             // With frm == 5, writing 0xFFFF to fflags must mask to 0x1f and leave frm == 5
             csrrw(0, CSR_FFLAGS, 8), // x8 = 0xFFFF
-            csrrs(9, CSR_FCSR, 0),   // assert x9 == 0xbf (not 0xff)
         ];
         let mut cpu = Cpu::new(&program, 0, 0, 1024).unwrap();
         // Upper 56 bits must be masked off on write
@@ -3420,5 +3428,208 @@ mod syscall_tests {
             run_ecall(&mut cpu, SYS_BRK, [ram_size + 1, 0, 0, 0, 0, 0]),
             ram_size
         );
+    }
+
+    #[test]
+    fn sc_permission_and_oob_preserve_reservation() {
+        let program = [
+            0x100a_37af, // lr.d x15, (x20)
+            0x185a_382f, // sc.d x16, x5, (x20)
+        ];
+        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
+        cpu.data_memory.set_test_regions(vec![
+            (0x2000, 0x1000, Permissions::READ | Permissions::WRITE),
+            // Gap at [0x3000, 0x4000)
+            (0x4000, 0x1000, Permissions::READ | Permissions::WRITE),
+        ]);
+        cpu.register_file.write(20, 0x2000);
+        cpu.register_file.write(5, 0x42);
+        cpu.register_file.write(16, 0xdead);
+
+        let expected_res = Some(ReservationSet {
+            addr: 0x2000,
+            size: DataSize::DoubleWord,
+        });
+
+        // Establish reservation, then make target read-only
+        cpu.step().unwrap();
+        assert_eq!(cpu.reservation_set, expected_res);
+        cpu.data_memory.set_permissions(0x2000, Permissions::READ);
+
+        // sc.d traps without advancing pc, clobbering rd, or consuming reservation
+        assert_eq!(
+            cpu.step(),
+            Err(CpuStepError::DataMemory(AddrError::PermissionDenied {
+                addr: 0x2000
+            }))
+        );
+        assert_eq!(cpu.pc, 4);
+        assert_eq!(cpu.register_file.read(16), 0xdead);
+        assert_eq!(cpu.reservation_set, expected_res);
+
+        // Alignment error takes precedence over permission error on a read-only region
+        cpu.register_file.write(20, 0x2004);
+        assert_eq!(
+            cpu.step(),
+            Err(CpuStepError::DataMemory(AddrError::Misaligned {
+                addr: 0x2004,
+                proper_align: 8
+            }))
+        );
+        assert_eq!(cpu.pc, 4);
+        assert_eq!(cpu.reservation_set, expected_res);
+
+        // Restoring WRITE lets the preserved reservation succeed
+        cpu.register_file.write(20, 0x2000);
+        cpu.data_memory
+            .set_permissions(0x2000, Permissions::READ | Permissions::WRITE);
+        assert_eq!(cpu.step(), Ok(ExecutionResult::Continue));
+        assert_eq!(cpu.register_file.read(16), 0);
+        assert_eq!(
+            cpu.data_memory
+                .read(0x2000, DataSize::DoubleWord, SignExtend::Zero)
+                .unwrap(),
+            0x42
+        );
+        assert_eq!(cpu.reservation_set, None);
+
+        // Out-of-range sc.d also leaves pc, rd, and reservation untouched
+        cpu.pc = 0;
+        cpu.step().unwrap();
+        cpu.register_file.write(20, 0x3000);
+        cpu.register_file.write(16, 0xbeef);
+        assert_eq!(
+            cpu.step(),
+            Err(CpuStepError::DataMemory(AddrError::OutOfRange {
+                addr: 0x3000
+            }))
+        );
+        assert_eq!(cpu.pc, 4);
+        assert_eq!(cpu.register_file.read(16), 0xbeef);
+        assert_eq!(cpu.reservation_set, expected_res);
+    }
+
+    fn write_iovecs(mem: &DataMemory, addr: u64, vecs: &[(u64, u64)]) {
+        for (i, &(base, len)) in vecs.iter().enumerate() {
+            let entry = addr + (i as u64) * 16;
+            mem.write(entry, base, DataSize::DoubleWord).unwrap();
+            mem.write(entry + 8, len, DataSize::DoubleWord).unwrap();
+        }
+    }
+
+    #[test]
+    fn ecall_io_permissions_and_fd_cursor() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("perms.bin");
+        let mut cpu = make_ecall_cpu(0x6000);
+        cpu.data_memory.set_test_regions(vec![
+            (0x1000, 0x1000, Permissions::READ | Permissions::WRITE), // path + iovecs
+            (0x2000, 0x1000, Permissions::READ | Permissions::WRITE), // rw buffer
+            (0x3000, 0x1000, Permissions::READ | Permissions::WRITE), // seeded, then R
+            (0x4000, 0x1000, Permissions::WRITE),                     // wo buffer
+                                                                      // Gap at [0x5000, 0x6000)
+        ]);
+
+        let path_addr = 0x1000;
+        let iov_addr = 0x1800;
+        let rw_addr = 0x2000;
+        let ro_addr = 0x3000;
+        let wo_addr = 0x4000;
+        let gap_addr = 0x5000;
+
+        write_cstr(&cpu.data_memory, path_addr, file_path.to_str().unwrap());
+        cpu.data_memory.write_bytes(rw_addr, b"abcdefgh").unwrap();
+        cpu.data_memory.write_bytes(ro_addr, b"readonly").unwrap();
+        cpu.data_memory.set_permissions(ro_addr, Permissions::READ);
+
+        let fd = run_ecall(
+            &mut cpu,
+            SYS_OPENAT,
+            [AT_FDCWD, path_addr, O_RDWR | O_CREAT | O_TRUNC, 0o644, 0, 0],
+        );
+
+        // sys_write / sys_writev: READ-only succeeds; WRITE-only fails without advancing fd
+        assert_eq!(run_ecall(&mut cpu, SYS_WRITE, [fd, ro_addr, 8, 0, 0, 0]), 8);
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_WRITE, [fd, wo_addr, 4, 0, 0, 0]),
+            ErrNo::EFAULT.to_syscall_ret()
+        );
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 8);
+
+        write_iovecs(&cpu.data_memory, iov_addr, &[(ro_addr, 4), (wo_addr, 4)]);
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, 2, 0, 0, 0]),
+            4
+        );
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 12);
+
+        write_iovecs(&cpu.data_memory, iov_addr, &[(wo_addr, 4)]);
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, 1, 0, 0, 0]),
+            ErrNo::EFAULT.to_syscall_ret()
+        );
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 12);
+
+        // Crossing R -> W fails without advancing fd
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_WRITE, [fd, 0x3ffe, 4, 0, 0, 0]),
+            ErrNo::EFAULT.to_syscall_ret()
+        );
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 12);
+
+        // sys_read: READ-only, gap, and RW->R fail before consuming bytes from fd
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_READ, [fd, ro_addr, 4, 0, 0, 0]),
+            ErrNo::EFAULT.to_syscall_ret()
+        );
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 0);
+
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_READ, [fd, gap_addr, 4, 0, 0, 0]),
+            ErrNo::EFAULT.to_syscall_ret()
+        );
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 0);
+
+        cpu.data_memory.write_bytes(0x2ffe, &[0xaa, 0xaa]).unwrap();
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_READ, [fd, 0x2ffe, 4, 0, 0, 0]),
+            ErrNo::EFAULT.to_syscall_ret()
+        );
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 0);
+        let mut edge = [0u8; 2];
+        cpu.data_memory.read_into(0x2ffe, &mut edge).unwrap();
+        assert_eq!(edge, [0xaa, 0xaa]);
+
+        // sys_read into WRITE-only buffer succeeds
+        assert_eq!(run_ecall(&mut cpu, SYS_READ, [fd, wo_addr, 4, 0, 0, 0]), 4);
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 4);
+        cpu.data_memory.set_permissions(wo_addr, Permissions::READ);
+        let mut got = [0u8; 4];
+        cpu.data_memory.read_into(wo_addr, &mut got).unwrap();
+        assert_eq!(&got, b"read");
+        cpu.data_memory.set_permissions(wo_addr, Permissions::WRITE);
+
+        // sys_readv: unwritable first iovec returns EFAULT without consuming fd
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 0, 0, 0, 0]), 0);
+        write_iovecs(&cpu.data_memory, iov_addr, &[(ro_addr, 4), (rw_addr, 4)]);
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_READV, [fd, iov_addr, 2, 0, 0, 0]),
+            ErrNo::EFAULT.to_syscall_ret()
+        );
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 0);
+
+        // sys_readv: unwritable second iovec keeps the first read and stops before advancing further
+        write_iovecs(&cpu.data_memory, iov_addr, &[(rw_addr, 4), (ro_addr, 4)]);
+        assert_eq!(
+            run_ecall(&mut cpu, SYS_READV, [fd, iov_addr, 2, 0, 0, 0]),
+            4
+        );
+        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 4);
+        let mut rw_buf = [0u8; 8];
+        cpu.data_memory.read_into(rw_addr, &mut rw_buf).unwrap();
+        assert_eq!(&rw_buf, b"readefgh");
+
+        assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [fd, 0, 0, 0, 0, 0]), 0);
     }
 }
