@@ -70,11 +70,24 @@ impl std::fmt::Display for CpuStepError {
                 value,
                 proper_align,
             }) => write!(f, "value {} needs an alignment of {}", value, proper_align),
+            Self::DataMemory(MemoryError::OutOfMemory {
+                requested,
+                available,
+            }) => {
+                write!(
+                    f,
+                    "oom: {} bytes requested when only {} available",
+                    requested, available
+                )
+            }
             Self::DataMemory(MemoryError::InvalidRegionBounds { start, end }) => {
                 write!(f, "invalid memory region from 0x{:x} to 0x{:x}", start, end)
             }
             Self::DataMemory(MemoryError::PermissionDenied { addr }) => {
                 write!(f, "access permission denied at address 0x{:x}", addr,)
+            }
+            Self::DataMemory(MemoryError::Overlapping { addr }) => {
+                write!(f, "overlapping memory region at 0x{:x}", addr)
             }
             Self::UnsupportedSyscall(sys) => write!(f, "unsupported or invalid syscall: {}", sys),
         }
@@ -375,7 +388,7 @@ impl Cpu {
 
         let instruction_memory = InstructionMemory::from_bytes(bytes, virtual_address)
             .map_err(CpuCreationError::InvalidFlatBinary)?;
-        let data_memory = DataMemory::new(ram_size)?;
+        let data_memory = DataMemory::single_region(ram_size)?;
 
         Ok(Self::build(
             instruction_memory,
@@ -534,7 +547,8 @@ impl Cpu {
             return Err(InvalidElfError::InvalidEntryPoint { pc }.into());
         }
 
-        let data_memory = DataMemory::new(ram_size)?;
+        // TODO: use DataMemory::empty for dynamic loading
+        let data_memory = DataMemory::single_region(ram_size)?;
         let mut code_segments = Vec::new();
         let mut valid_pc = false;
         let mut max_vaddr = 0u64;
@@ -2778,7 +2792,7 @@ mod test {
             ];
             for args in cases {
                 let ram_size = 0x1000;
-                let dm = DataMemory::new(ram_size).unwrap();
+                let dm = DataMemory::single_region(ram_size).unwrap();
                 let sp = Cpu::linux_stack(&dm, ram_size, 0x1000, 0x100, None, args).unwrap();
                 assert_eq!(sp % 16, 0);
                 assert_eq!(read_u64(&dm, sp), args.len() as u64);
@@ -2812,7 +2826,7 @@ mod test {
             }
 
             // Interior NUL rejected
-            let dm = DataMemory::new(0x1000).unwrap();
+            let dm = DataMemory::single_region(0x1000).unwrap();
             assert_eq!(
                 Cpu::linux_stack(&dm, 0x1000, 0, 0, None, &["ok", "bad\0arg"]),
                 Err(CpuCreationError::InteriorNullArg)
