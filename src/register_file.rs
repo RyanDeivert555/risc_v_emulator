@@ -10,9 +10,7 @@ impl RegisterFile {
     pub const A1: u8 = 11;
     pub const A2: u8 = 12;
     pub const A3: u8 = 13;
-    #[allow(unused, reason = "register not used yet")]
     pub const A4: u8 = 14;
-    #[allow(unused, reason = "register not used yet")]
     pub const A5: u8 = 15;
     #[allow(unused, reason = "register not used yet")]
     pub const A6: u8 = 16;

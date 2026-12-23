@@ -15,8 +15,59 @@ const SYS_SCRATCH_SIZE: usize = 4096;
 const PAGE_SIZE: u64 = 1 << 12;
 const STACK_GUARD: u64 = PAGE_SIZE;
 const MAX_FILENAME_LEN: usize = 4096;
+// RV64 Sv39 user-space bounds
+const USER_MIN_ADDR: u64 = 0x0000_0001_0000; // 64 KiB null guard
+const TASK_SIZE: u64 = 0x0040_0000_0000; // 256 GiB Sv39 ceiling
+const MMAP_ALLOC_MIN: u64 = 0x0020_0000_0000; // above PIE + brk heap
+const MMAP_ALLOC_MAX: u64 = 0x003f_0000_0000; // below stack guard + stack
 const THREAD_ID: u64 = 1;
 const ID: u64 = 1000;
+
+const MAP_TYPE_MASK: u64 = 0x0f;
+const MAP_SHARED: u64 = 0x01;
+const MAP_PRIVATE: u64 = 0x02;
+const MAP_SHARED_VALIDATE: u64 = 0x03;
+
+bitflags::bitflags! {
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    struct MMapFlags: u64 {
+        // Behavioral flags
+        const FIXED           = 0x0000_0010;
+        const ANONYMOUS       = 0x0000_0020;
+        const FIXED_NOREPLACE = 0x0010_0000;
+
+        // Hint / no-op flags commonly passed by libc and allocators
+        const DENYWRITE       = 0x0000_0800;
+        const EXECUTABLE      = 0x0000_1000;
+        const LOCKED          = 0x0000_2000;
+        const NORESERVE       = 0x0000_4000;
+        const POPULATE        = 0x0000_8000;
+        const NONBLOCK        = 0x0001_0000;
+        const STACK           = 0x0002_0000;
+    }
+}
+
+fn parse_mmap_flags(raw_flags: u64) -> Result<MMapFlags, ErrNo> {
+    let map_type = raw_flags & MAP_TYPE_MASK;
+    let modifiers = raw_flags & !MAP_TYPE_MASK;
+
+    match map_type {
+        MAP_SHARED | MAP_PRIVATE => Ok(MMapFlags::from_bits_truncate(modifiers)),
+        MAP_SHARED_VALIDATE => MMapFlags::from_bits(modifiers).ok_or(ErrNo::EOPNOTSUPP),
+        _ => Err(ErrNo::EINVAL),
+    }
+}
+
+fn check_fixed_bounds(addr: u64, aligned_len: u64) -> Result<(), ErrNo> {
+    if !addr.is_multiple_of(PAGE_SIZE) || addr < USER_MIN_ADDR {
+        return Err(ErrNo::EINVAL);
+    }
+
+    match addr.checked_add(aligned_len) {
+        Some(end) if end <= TASK_SIZE => Ok(()),
+        _ => Err(ErrNo::ENOMEM),
+    }
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 struct ReservationSet {
@@ -1206,6 +1257,126 @@ impl Cpu {
         Ok(new_brk)
     }
 
+    fn sys_munmap(&mut self) -> Result<u64, ErrNo> {
+        let addr = self.register_file.read(RegisterFile::A0);
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(ErrNo::EINVAL);
+        }
+
+        let len = self.register_file.read(RegisterFile::A1);
+        if len == 0 {
+            return Err(ErrNo::EINVAL);
+        }
+
+        let aligned_len = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(ErrNo::EINVAL)?;
+        self.data_memory
+            .unmap(addr, aligned_len)
+            .map_err(|_| ErrNo::EINVAL)?;
+
+        Ok(0)
+    }
+
+    fn sys_mmap(&mut self) -> Result<u64, ErrNo> {
+        let offset = self.register_file.read(RegisterFile::A5);
+        if !offset.is_multiple_of(PAGE_SIZE) {
+            return Err(ErrNo::EINVAL);
+        }
+
+        let len = self.register_file.read(RegisterFile::A1);
+        if len == 0 {
+            return Err(ErrNo::EINVAL);
+        }
+        let aligned_len = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(ErrNo::ENOMEM)?;
+
+        let prot = self.register_file.read(RegisterFile::A2);
+        let prot_bits = u8::try_from(prot).map_err(|_| ErrNo::EINVAL)?;
+        let permissions = Permissions::from_bits(prot_bits).ok_or(ErrNo::EINVAL)?;
+
+        let flags = self.register_file.read(RegisterFile::A3);
+        let flags = parse_mmap_flags(flags)?;
+        if !flags.contains(MMapFlags::ANONYMOUS) {
+            // TODO: for dyanmic linking
+            return Err(ErrNo::ENOSYS);
+        }
+
+        let addr = self.register_file.read(RegisterFile::A0);
+
+        if flags.contains(MMapFlags::FIXED_NOREPLACE) {
+            check_fixed_bounds(addr, aligned_len)?;
+
+            return match self.data_memory.map(addr, aligned_len, permissions) {
+                Ok(()) => Ok(addr),
+                Err(MemoryError::Overlapping { .. }) => Err(ErrNo::EEXIST),
+                Err(_) => Err(ErrNo::ENOMEM),
+            };
+        }
+
+        if flags.contains(MMapFlags::FIXED) {
+            check_fixed_bounds(addr, aligned_len)?;
+
+            return self
+                .data_memory
+                .map_fixed(addr, aligned_len, permissions)
+                .map(|()| addr)
+                .map_err(|_| ErrNo::ENOMEM);
+        }
+
+        if addr != 0 {
+            let hint = addr & !(PAGE_SIZE - 1);
+            let in_user_space = hint >= USER_MIN_ADDR
+                && hint
+                    .checked_add(aligned_len)
+                    .is_some_and(|end| end <= TASK_SIZE);
+
+            if in_user_space {
+                match self.data_memory.map(hint, aligned_len, permissions) {
+                    Ok(()) => return Ok(hint),
+                    Err(MemoryError::Overlapping { .. }) => {}
+                    Err(_) => return Err(ErrNo::ENOMEM),
+                }
+            }
+        }
+
+        self.data_memory
+            .map_anywhere(
+                aligned_len,
+                permissions,
+                MMAP_ALLOC_MIN,
+                MMAP_ALLOC_MAX,
+                PAGE_SIZE,
+            )
+            .map_err(|_| ErrNo::ENOMEM)
+    }
+
+    fn sys_mprotect(&mut self) -> Result<u64, ErrNo> {
+        let addr = self.register_file.read(RegisterFile::A0);
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(ErrNo::EINVAL);
+        }
+
+        let prot = self.register_file.read(RegisterFile::A2);
+        let prot_bits = u8::try_from(prot).map_err(|_| ErrNo::EINVAL)?;
+        let permissions = Permissions::from_bits(prot_bits).ok_or(ErrNo::EINVAL)?;
+
+        let len = self.register_file.read(RegisterFile::A1);
+        if len == 0 {
+            return Ok(0);
+        }
+
+        let aligned_len = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(ErrNo::ENOMEM)?;
+
+        match self.data_memory.protect(addr, aligned_len, permissions) {
+            Err(_) => Err(ErrNo::ENOMEM),
+            Ok(()) => Ok(0),
+        }
+    }
+
     fn sys_ioctl(&mut self) -> Result<u64, ErrNo> {
         let fd = self.register_file.read(RegisterFile::A0) as Fd;
 
@@ -1237,6 +1408,9 @@ impl Cpu {
             }
             96 => self.sys_set_tid_address(),
             214 => self.sys_brk(),
+            215 => self.sys_munmap(),
+            222 => self.sys_mmap(),
+            226 => self.sys_mprotect(),
 
             other => return Err(CpuStepError::UnsupportedSyscall(other)),
         };
@@ -1805,6 +1979,9 @@ mod test {
         pub const SYS_EXIT_GROUP: u64 = 94;
         pub const SYS_SET_TID_ADDRESS: u64 = 96;
         pub const SYS_BRK: u64 = 214;
+        pub const SYS_MUNMAP: u64 = 215;
+        pub const SYS_MMAP: u64 = 222;
+        pub const SYS_MPROTECT: u64 = 226;
 
         pub const AT_FDCWD: u64 = (-100i64).cast_unsigned();
         pub const UIO_MAXIOV: u64 = 1024;
@@ -1814,6 +1991,10 @@ mod test {
         pub const O_EXCL: u64 = 0o200;
         pub const O_TRUNC: u64 = 0o1000;
         pub const O_DIRECTORY: u64 = 0x10000;
+        pub const PROT_NONE: u64 = 0x0;
+        pub const PROT_READ: u64 = 0x1;
+        pub const PROT_WRITE: u64 = 0x2;
+        pub const PROT_EXEC: u64 = 0x4;
 
         const ARG_REGS: [u8; 6] = [
             RegisterFile::A0,
@@ -1986,6 +2167,13 @@ mod test {
 
         pub fn make_ecall_cpu(ram_size: u64) -> Cpu {
             Cpu::new(&[ECALL], ECALL_PC, ECALL_PC, ram_size).unwrap()
+        }
+
+        pub fn make_mmap_cpu(max_bytes: u64) -> Cpu {
+            let mut cpu = make_ecall_cpu(0);
+            cpu.data_memory = DataMemory::empty(max_bytes);
+
+            cpu
         }
 
         pub fn make_elf_ecall_cpu(ram_size: u64, mem_size: u64) -> Cpu {
@@ -3230,6 +3418,521 @@ mod test {
             assert_eq!(
                 run_ecall(&mut cpu, SYS_BRK, [start_brk + 16, 0, 0, 0, 0, 0]),
                 start_brk
+            );
+        }
+
+        #[test]
+        fn mmap_validation_flags_and_page_rounding() {
+            let mut cpu = make_mmap_cpu(4 * PAGE_SIZE);
+            let rw = PROT_READ | PROT_WRITE;
+            let anon = MAP_PRIVATE | MMapFlags::ANONYMOUS.bits();
+
+            // Misaligned offset and zero length -> EINVAL
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_MMAP, [0, PAGE_SIZE, rw, anon, u64::MAX, 1]),
+                ErrNo::EINVAL.to_syscall_ret()
+            );
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_MMAP, [0, 0, rw, anon, u64::MAX, 0]),
+                ErrNo::EINVAL.to_syscall_ret()
+            );
+
+            // Length page-rounding overflow -> ENOMEM
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MMAP,
+                    [0, u64::MAX - PAGE_SIZE + 2, rw, anon, u64::MAX, 0]
+                ),
+                ErrNo::ENOMEM.to_syscall_ret()
+            );
+
+            // Invalid prot bits (including upper bits that would truncate to u8) -> EINVAL
+            for bad_prot in [0x8, 0x100, 0x101, u64::MAX] {
+                assert_eq!(
+                    run_ecall(
+                        &mut cpu,
+                        SYS_MMAP,
+                        [0, PAGE_SIZE, bad_prot, anon, u64::MAX, 0]
+                    ),
+                    ErrNo::EINVAL.to_syscall_ret()
+                );
+            }
+
+            // Missing or invalid MAP_TYPE -> EINVAL
+            for bad_type in [0u64, 0x04, 0x0f] {
+                let flags = bad_type | MMapFlags::ANONYMOUS.bits();
+                assert_eq!(
+                    run_ecall(&mut cpu, SYS_MMAP, [0, PAGE_SIZE, rw, flags, u64::MAX, 0]),
+                    ErrNo::EINVAL.to_syscall_ret()
+                );
+            }
+
+            // MAP_SHARED_VALIDATE rejects unknown modifier bits with EOPNOTSUPP, accepts known hints
+            let validate_bad = MAP_SHARED_VALIDATE | MMapFlags::ANONYMOUS.bits() | (1u64 << 40);
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MMAP,
+                    [0, PAGE_SIZE, rw, validate_bad, u64::MAX, 0]
+                ),
+                ErrNo::EOPNOTSUPP.to_syscall_ret()
+            );
+
+            let validate_ok = MAP_SHARED_VALIDATE
+                | (MMapFlags::ANONYMOUS
+                    | MMapFlags::NORESERVE
+                    | MMapFlags::STACK
+                    | MMapFlags::DENYWRITE)
+                    .bits();
+            let a1 = run_ecall(&mut cpu, SYS_MMAP, [0, 1, rw, validate_ok, u64::MAX, 0]);
+            assert_eq!(a1, MMAP_ALLOC_MIN);
+
+            // len = 1 rounds up to a full zeroed page; byte past page end is OOB
+            assert_filled(&cpu.data_memory, a1, PAGE_SIZE as usize, 0x00);
+            cpu.data_memory
+                .write(a1 + PAGE_SIZE - 1, 0xab, DataSize::Byte)
+                .unwrap();
+            assert_eq!(
+                cpu.data_memory
+                    .read(a1 + PAGE_SIZE, DataSize::Byte, SignExtend::Zero),
+                Err(MemoryError::OutOfRange {
+                    addr: a1 + PAGE_SIZE
+                })
+            );
+
+            // MAP_PRIVATE and MAP_SHARED ignore unknown modifier bits; MAP_ANONYMOUS ignores fd
+            let a2 = run_ecall(
+                &mut cpu,
+                SYS_MMAP,
+                [0, PAGE_SIZE, rw, anon | (1u64 << 40), 999, 0],
+            );
+            assert_eq!(a2, MMAP_ALLOC_MIN + PAGE_SIZE);
+
+            let shared_anon = MAP_SHARED | MMapFlags::ANONYMOUS.bits() | (1u64 << 35);
+            let a3 = run_ecall(
+                &mut cpu,
+                SYS_MMAP,
+                [0, PAGE_SIZE, PROT_READ, shared_anon, u64::MAX, 0],
+            );
+            assert_eq!(a3, MMAP_ALLOC_MIN + 2 * PAGE_SIZE);
+
+            // File-backed mapping (without MAP_ANONYMOUS) currently returns ENOSYS
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_MMAP, [0, PAGE_SIZE, rw, MAP_PRIVATE, 3, 0]),
+                ErrNo::ENOSYS.to_syscall_ret()
+            );
+        }
+
+        #[test]
+        fn mmap_placement_hints_fixed_noreplace_and_budget() {
+            let mut cpu = make_mmap_cpu(3 * PAGE_SIZE);
+            let rw = PROT_READ | PROT_WRITE;
+            let anon = MAP_PRIVATE | MMapFlags::ANONYMOUS.bits();
+            let fixed = anon | MMapFlags::FIXED.bits();
+            let noreplace = anon | MMapFlags::FIXED_NOREPLACE.bits();
+
+            // 1. Auto-placement starts at MMAP_ALLOC_MIN (budget: 1/3)
+            let p0 = run_ecall(&mut cpu, SYS_MMAP, [0, PAGE_SIZE, rw, anon, u64::MAX, 0]);
+            assert_eq!(p0, MMAP_ALLOC_MIN);
+
+            // 2. Unaligned non-fixed hint below MMAP_ALLOC_MIN rounds down and is honored (2/3)
+            let hinted = run_ecall(
+                &mut cpu,
+                SYS_MMAP,
+                [USER_MIN_ADDR + 0x123, PAGE_SIZE, rw, anon, u64::MAX, 0],
+            );
+            assert_eq!(hinted, USER_MIN_ADDR);
+            cpu.data_memory
+                .write(USER_MIN_ADDR, 0xdead_beef, DataSize::Word)
+                .unwrap();
+
+            // 3. Overlapping non-fixed hint falls back to MMAP_ALLOC window (3/3 - budget full)
+            let fallback = run_ecall(
+                &mut cpu,
+                SYS_MMAP,
+                [USER_MIN_ADDR, PAGE_SIZE, rw, anon, u64::MAX, 0],
+            );
+            assert_eq!(fallback, MMAP_ALLOC_MIN + PAGE_SIZE);
+
+            // 4. Exhausted budget fails immediately even for a free hint
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MMAP,
+                    [USER_MIN_ADDR + PAGE_SIZE, PAGE_SIZE, rw, anon, u64::MAX, 0]
+                ),
+                ErrNo::ENOMEM.to_syscall_ret()
+            );
+
+            // 5. PROT_NONE costs 0 budget and succeeds at 100% RAM utilization
+            let guard = run_ecall(
+                &mut cpu,
+                SYS_MMAP,
+                [0, 2 * PAGE_SIZE, PROT_NONE, anon, u64::MAX, 0],
+            );
+            assert_eq!(guard, MMAP_ALLOC_MIN + 2 * PAGE_SIZE);
+
+            // 6. MAP_FIXED_NOREPLACE bounds, overlap -> EEXIST, and precedence over MAP_FIXED
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MMAP,
+                    [USER_MIN_ADDR + 8, PAGE_SIZE, rw, noreplace, u64::MAX, 0]
+                ),
+                ErrNo::EINVAL.to_syscall_ret()
+            );
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MMAP,
+                    [PAGE_SIZE, PAGE_SIZE, rw, noreplace, u64::MAX, 0]
+                ),
+                ErrNo::EINVAL.to_syscall_ret()
+            );
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MMAP,
+                    [TASK_SIZE, PAGE_SIZE, rw, noreplace, u64::MAX, 0]
+                ),
+                ErrNo::ENOMEM.to_syscall_ret()
+            );
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MMAP,
+                    [USER_MIN_ADDR, PAGE_SIZE, rw, noreplace, u64::MAX, 0]
+                ),
+                ErrNo::EEXIST.to_syscall_ret()
+            );
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MMAP,
+                    [USER_MIN_ADDR, PAGE_SIZE, rw, fixed | noreplace, u64::MAX, 0]
+                ),
+                ErrNo::EEXIST.to_syscall_ret()
+            );
+            assert_eq!(
+                cpu.data_memory
+                    .read(USER_MIN_ADDR, DataSize::Word, SignExtend::Zero)
+                    .unwrap(),
+                0xdead_beef
+            );
+
+            // 7. MAP_FIXED bounds and in-place overwrite at 100% full budget (net delta 0)
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_MMAP, [0, PAGE_SIZE, rw, fixed, u64::MAX, 0]),
+                ErrNo::EINVAL.to_syscall_ret()
+            );
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MMAP,
+                    [TASK_SIZE - PAGE_SIZE, 2 * PAGE_SIZE, rw, fixed, u64::MAX, 0]
+                ),
+                ErrNo::ENOMEM.to_syscall_ret()
+            );
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MMAP,
+                    [USER_MIN_ADDR, PAGE_SIZE, PROT_READ, fixed, u64::MAX, 0]
+                ),
+                USER_MIN_ADDR
+            );
+            assert_filled(&cpu.data_memory, USER_MIN_ADDR, PAGE_SIZE as usize, 0x00);
+            assert_eq!(
+                cpu.data_memory.write(USER_MIN_ADDR, 1, DataSize::Byte),
+                Err(MemoryError::PermissionDenied {
+                    addr: USER_MIN_ADDR
+                })
+            );
+
+            // 8. Free one page -> MAP_FIXED_NOREPLACE succeeds; out-of-window hints fall back
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_MUNMAP, [p0, PAGE_SIZE, 0, 0, 0, 0]),
+                0
+            );
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MMAP,
+                    [
+                        USER_MIN_ADDR + PAGE_SIZE,
+                        PAGE_SIZE,
+                        rw,
+                        noreplace,
+                        u64::MAX,
+                        0
+                    ]
+                ),
+                USER_MIN_ADDR + PAGE_SIZE
+            );
+
+            // Hint below USER_MIN_ADDR and hint past TASK_SIZE both fall back to map_anywhere
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MMAP,
+                    [PAGE_SIZE, PAGE_SIZE, PROT_NONE, anon, u64::MAX, 0]
+                ),
+                MMAP_ALLOC_MIN
+            );
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MMAP,
+                    [TASK_SIZE, PAGE_SIZE, PROT_NONE, anon, u64::MAX, 0]
+                ),
+                MMAP_ALLOC_MIN + 4 * PAGE_SIZE
+            );
+        }
+
+        #[test]
+        fn munmap_validation_splitting_and_budget_reclaim() {
+            let mut cpu = make_mmap_cpu(3 * PAGE_SIZE);
+            let rw = PROT_READ | PROT_WRITE;
+            let anon = MAP_PRIVATE | MMapFlags::ANONYMOUS.bits();
+
+            // Misaligned addr, zero len, rounding overflow, and addr+len overflow -> EINVAL
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MUNMAP,
+                    [USER_MIN_ADDR + 1, PAGE_SIZE, 0, 0, 0, 0]
+                ),
+                ErrNo::EINVAL.to_syscall_ret()
+            );
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_MUNMAP, [USER_MIN_ADDR, 0, 0, 0, 0, 0]),
+                ErrNo::EINVAL.to_syscall_ret()
+            );
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_MUNMAP, [USER_MIN_ADDR, u64::MAX, 0, 0, 0, 0]),
+                ErrNo::EINVAL.to_syscall_ret()
+            );
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MUNMAP,
+                    [u64::MAX - PAGE_SIZE + 1, PAGE_SIZE, 0, 0, 0, 0]
+                ),
+                ErrNo::EINVAL.to_syscall_ret()
+            );
+
+            // Unmapping an unmapped range is a valid no-op
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_MUNMAP, [USER_MIN_ADDR, PAGE_SIZE, 0, 0, 0, 0]),
+                0
+            );
+
+            // Map 3 pages (100% budget), paint each page distinctly, punch a 1-page hole
+            let base = run_ecall(
+                &mut cpu,
+                SYS_MMAP,
+                [0, 3 * PAGE_SIZE, rw, anon, u64::MAX, 0],
+            );
+            cpu.data_memory
+                .write_bytes(base, &vec![0x11; PAGE_SIZE as usize])
+                .unwrap();
+            cpu.data_memory
+                .write_bytes(base + PAGE_SIZE, &vec![0x22; PAGE_SIZE as usize])
+                .unwrap();
+            cpu.data_memory
+                .write_bytes(base + 2 * PAGE_SIZE, &vec![0x33; PAGE_SIZE as usize])
+                .unwrap();
+
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_MMAP, [0, PAGE_SIZE, rw, anon, u64::MAX, 0]),
+                ErrNo::ENOMEM.to_syscall_ret()
+            );
+
+            // Unaligned len = 1 rounds up to full PAGE_SIZE
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_MUNMAP, [base + PAGE_SIZE, 1, 0, 0, 0, 0]),
+                0
+            );
+            assert_filled(&cpu.data_memory, base, PAGE_SIZE as usize, 0x11);
+            assert_filled(
+                &cpu.data_memory,
+                base + 2 * PAGE_SIZE,
+                PAGE_SIZE as usize,
+                0x33,
+            );
+            assert_eq!(
+                cpu.data_memory
+                    .read(base + PAGE_SIZE, DataSize::Byte, SignExtend::Zero),
+                Err(MemoryError::OutOfRange {
+                    addr: base + PAGE_SIZE
+                })
+            );
+            assert_eq!(
+                cpu.data_memory
+                    .read(base + 2 * PAGE_SIZE - 1, DataSize::Byte, SignExtend::Zero),
+                Err(MemoryError::OutOfRange {
+                    addr: base + 2 * PAGE_SIZE - 1
+                })
+            );
+
+            // Reclaimed budget and VA hole can be re-mapped immediately
+            let reused = run_ecall(&mut cpu, SYS_MMAP, [0, PAGE_SIZE, rw, anon, u64::MAX, 0]);
+            assert_eq!(reused, base + PAGE_SIZE);
+            assert_filled(&cpu.data_memory, reused, PAGE_SIZE as usize, 0x00);
+        }
+
+        #[test]
+        fn mprotect_validation_lazy_alloc_and_atomicity() {
+            let mut cpu = make_mmap_cpu(2 * PAGE_SIZE);
+            let rw = PROT_READ | PROT_WRITE;
+            let anon = MAP_PRIVATE | MMapFlags::ANONYMOUS.bits();
+
+            // Misaligned addr and bad prot -> EINVAL (bad prot checked even when len == 0)
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MPROTECT,
+                    [USER_MIN_ADDR + 0x100, PAGE_SIZE, PROT_READ, 0, 0, 0]
+                ),
+                ErrNo::EINVAL.to_syscall_ret()
+            );
+            for bad_prot in [0x8, 0x100, u64::MAX] {
+                assert_eq!(
+                    run_ecall(
+                        &mut cpu,
+                        SYS_MPROTECT,
+                        [USER_MIN_ADDR, PAGE_SIZE, bad_prot, 0, 0, 0]
+                    ),
+                    ErrNo::EINVAL.to_syscall_ret()
+                );
+                assert_eq!(
+                    run_ecall(
+                        &mut cpu,
+                        SYS_MPROTECT,
+                        [USER_MIN_ADDR, 0, bad_prot, 0, 0, 0]
+                    ),
+                    ErrNo::EINVAL.to_syscall_ret()
+                );
+            }
+
+            // len == 0 with valid addr + prot succeeds even when unmapped
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MPROTECT,
+                    [USER_MIN_ADDR, 0, PROT_NONE, 0, 0, 0]
+                ),
+                0
+            );
+
+            // Length rounding overflow and unmapped target -> ENOMEM
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MPROTECT,
+                    [USER_MIN_ADDR, u64::MAX, PROT_READ, 0, 0, 0]
+                ),
+                ErrNo::ENOMEM.to_syscall_ret()
+            );
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MPROTECT,
+                    [USER_MIN_ADDR, PAGE_SIZE, PROT_READ, 0, 0, 0]
+                ),
+                ErrNo::ENOMEM.to_syscall_ret()
+            );
+
+            // Reserve 3 pages PROT_NONE (0 budget), promote middle page with unaligned len = 1
+            let base = run_ecall(
+                &mut cpu,
+                SYS_MMAP,
+                [0, 3 * PAGE_SIZE, PROT_NONE, anon, u64::MAX, 0],
+            );
+            let mid = base + PAGE_SIZE;
+            assert_eq!(run_ecall(&mut cpu, SYS_MPROTECT, [mid, 1, rw, 0, 0, 0]), 0);
+            assert_filled(&cpu.data_memory, mid, PAGE_SIZE as usize, 0x00);
+            cpu.data_memory
+                .write(mid, 0x1234_5678_9abc_def0, DataSize::DoubleWord)
+                .unwrap();
+            assert_eq!(
+                cpu.data_memory.read(base, DataSize::Byte, SignExtend::Zero),
+                Err(MemoryError::PermissionDenied { addr: base })
+            );
+            assert_eq!(
+                cpu.data_memory
+                    .read(base + 2 * PAGE_SIZE, DataSize::Byte, SignExtend::Zero),
+                Err(MemoryError::PermissionDenied {
+                    addr: base + 2 * PAGE_SIZE
+                })
+            );
+
+            // Downgrade to PROT_NONE then upgrade to RX preserves data without double-charging
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_MPROTECT, [mid, PAGE_SIZE, PROT_NONE, 0, 0, 0]),
+                0
+            );
+            assert_eq!(
+                cpu.data_memory
+                    .read(mid, DataSize::DoubleWord, SignExtend::Zero),
+                Err(MemoryError::PermissionDenied { addr: mid })
+            );
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MPROTECT,
+                    [mid, PAGE_SIZE, PROT_READ | PROT_EXEC, 0, 0, 0]
+                ),
+                0
+            );
+            assert_eq!(read_u64(&cpu.data_memory, mid), 0x1234_5678_9abc_def0);
+            assert_eq!(
+                cpu.data_memory
+                    .check_range(mid, PAGE_SIZE, Permissions::EXECUTE),
+                Ok(())
+            );
+            assert_eq!(
+                cpu.data_memory.write(mid, 0, DataSize::Byte),
+                Err(MemoryError::PermissionDenied { addr: mid })
+            );
+
+            // Budget exhaustion fails atomically (needs 2 more pages, only 1 left)
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MPROTECT,
+                    [base, 3 * PAGE_SIZE, PROT_READ, 0, 0, 0]
+                ),
+                ErrNo::ENOMEM.to_syscall_ret()
+            );
+            assert_eq!(
+                cpu.data_memory.read(base, DataSize::Byte, SignExtend::Zero),
+                Err(MemoryError::PermissionDenied { addr: base })
+            );
+            assert_eq!(read_u64(&cpu.data_memory, mid), 0x1234_5678_9abc_def0);
+
+            // Unmapped hole fails atomically without mutating mapped prefix
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MUNMAP,
+                    [base + 2 * PAGE_SIZE, PAGE_SIZE, 0, 0, 0, 0]
+                ),
+                0
+            );
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_MPROTECT,
+                    [mid, 2 * PAGE_SIZE, PROT_WRITE, 0, 0, 0]
+                ),
+                ErrNo::ENOMEM.to_syscall_ret()
+            );
+            assert_eq!(read_u64(&cpu.data_memory, mid), 0x1234_5678_9abc_def0);
+            assert_eq!(
+                cpu.data_memory.write(mid, 0, DataSize::Byte),
+                Err(MemoryError::PermissionDenied { addr: mid })
             );
         }
     }

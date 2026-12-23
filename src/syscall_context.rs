@@ -18,6 +18,7 @@ impl ErrNo {
     pub const EIO: Self = Self(5);
     pub const EBADF: Self = Self(9);
     pub const EAGAIN: Self = Self(11);
+    pub const ENOMEM: Self = Self(12);
     pub const EACCES: Self = Self(13);
     pub const EFAULT: Self = Self(14);
     pub const EEXIST: Self = Self(17);
@@ -30,6 +31,7 @@ impl ErrNo {
     pub const EPIPE: Self = Self(32);
     pub const ENAMETOOLONG: Self = Self(36);
     pub const ENOSYS: Self = Self(38);
+    pub const EOPNOTSUPP: Self = Self(95);
 
     pub const fn to_syscall_ret(self) -> u64 {
         self.0.wrapping_neg()
