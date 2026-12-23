@@ -1,7 +1,7 @@
 use std::{io::SeekFrom, path::PathBuf};
 
 use crate::{
-    data_memory::{AddrError, DataMemory, DataSize, Permissions, SignExtend},
+    data_memory::{DataMemory, DataSize, MemoryError, Permissions, SignExtend},
     fpu::{FloatSize, Fpu},
     instruction_memory::{
         AluOp, AmoOp, CodeSegment, Condition, CsrOp, CsrSource, FetchError, Instruction,
@@ -47,7 +47,7 @@ pub struct Cpu {
 pub enum CpuStepError {
     IllegalInstruction { pc: u64, instruction: Instruction },
     InstructionMemory(FetchError),
-    DataMemory(AddrError),
+    DataMemory(MemoryError),
     UnsupportedSyscall(u64),
 }
 
@@ -63,15 +63,17 @@ impl std::fmt::Display for CpuStepError {
             Self::InstructionMemory(FetchError::Misaligned { pc }) => {
                 write!(f, "misaligned instruction access at pc 0x{:x}", pc)
             }
-            Self::DataMemory(AddrError::OutOfRange { addr }) => {
+            Self::DataMemory(MemoryError::OutOfRange { addr }) => {
                 write!(f, "memory out of range at address 0x{:x}", addr)
             }
-            Self::DataMemory(AddrError::Misaligned { addr, proper_align }) => write!(
-                f,
-                "misaligned memory access at address 0x{:x} needs an alignment of {}",
-                addr, proper_align
-            ),
-            Self::DataMemory(AddrError::PermissionDenied { addr }) => {
+            Self::DataMemory(MemoryError::Misaligned {
+                value,
+                proper_align,
+            }) => write!(f, "value {} needs an alignment of {}", value, proper_align),
+            Self::DataMemory(MemoryError::InvalidRegionBounds { start, end }) => {
+                write!(f, "invalid memory region from 0x{:x} to 0x{:x}", start, end)
+            }
+            Self::DataMemory(MemoryError::PermissionDenied { addr }) => {
                 write!(f, "access permission denied at address 0x{:x}", addr,)
             }
             Self::UnsupportedSyscall(sys) => write!(f, "unsupported or invalid syscall: {}", sys),
@@ -87,8 +89,8 @@ impl From<FetchError> for CpuStepError {
     }
 }
 
-impl From<AddrError> for CpuStepError {
-    fn from(value: AddrError) -> Self {
+impl From<MemoryError> for CpuStepError {
+    fn from(value: MemoryError) -> Self {
         Self::DataMemory(value)
     }
 }
@@ -129,6 +131,7 @@ impl From<InstructionLoadError> for InvalidElfError {
 pub enum CpuCreationError {
     InteriorNullArg,
     RamMisalign,
+    Memory(MemoryError),
     InvalidElf(InvalidElfError),
     InvalidFlatBinary(InstructionLoadError),
     OutOfRam { current: u64, required: u64 },
@@ -146,6 +149,12 @@ impl From<InvalidCodeSegmentError> for CpuCreationError {
     }
 }
 
+impl From<MemoryError> for CpuCreationError {
+    fn from(value: MemoryError) -> Self {
+        Self::Memory(value)
+    }
+}
+
 impl std::fmt::Display for CpuCreationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -158,6 +167,7 @@ impl std::fmt::Display for CpuCreationError {
                 "not enough ram, need {} bytes, have {}",
                 required, current
             ),
+            Self::Memory(reason) => write!(f, "invalid memory setup: {:?}", reason,),
         }
     }
 }
@@ -365,7 +375,7 @@ impl Cpu {
 
         let instruction_memory = InstructionMemory::from_bytes(bytes, virtual_address)
             .map_err(CpuCreationError::InvalidFlatBinary)?;
-        let data_memory = DataMemory::new(ram_size);
+        let data_memory = DataMemory::new(ram_size)?;
 
         Ok(Self::build(
             instruction_memory,
@@ -524,7 +534,7 @@ impl Cpu {
             return Err(InvalidElfError::InvalidEntryPoint { pc }.into());
         }
 
-        let data_memory = DataMemory::new(ram_size);
+        let data_memory = DataMemory::new(ram_size)?;
         let mut code_segments = Vec::new();
         let mut valid_pc = false;
         let mut max_vaddr = 0u64;
@@ -2298,7 +2308,9 @@ mod test {
 
             assert_eq!(
                 cpu.step(),
-                Err(CpuStepError::DataMemory(AddrError::OutOfRange { addr: 16 }))
+                Err(CpuStepError::DataMemory(MemoryError::OutOfRange {
+                    addr: 16
+                }))
             );
         }
 
@@ -2394,7 +2406,7 @@ mod test {
             // Permission fault leaves pc, rd, and reservation untouched
             assert_eq!(
                 cpu.step(),
-                Err(CpuStepError::DataMemory(AddrError::PermissionDenied {
+                Err(CpuStepError::DataMemory(MemoryError::PermissionDenied {
                     addr: 0x2000
                 }))
             );
@@ -2406,8 +2418,8 @@ mod test {
             cpu.register_file.write(20, 0x2004);
             assert_eq!(
                 cpu.step(),
-                Err(CpuStepError::DataMemory(AddrError::Misaligned {
-                    addr: 0x2004,
+                Err(CpuStepError::DataMemory(MemoryError::Misaligned {
+                    value: 0x2004,
                     proper_align: 8
                 }))
             );
@@ -2429,7 +2441,7 @@ mod test {
             cpu.register_file.write(16, 0xbeef);
             assert_eq!(
                 cpu.step(),
-                Err(CpuStepError::DataMemory(AddrError::OutOfRange {
+                Err(CpuStepError::DataMemory(MemoryError::OutOfRange {
                     addr: 0x3000
                 }))
             );
@@ -2766,7 +2778,7 @@ mod test {
             ];
             for args in cases {
                 let ram_size = 0x1000;
-                let dm = DataMemory::new(ram_size);
+                let dm = DataMemory::new(ram_size).unwrap();
                 let sp = Cpu::linux_stack(&dm, ram_size, 0x1000, 0x100, None, args).unwrap();
                 assert_eq!(sp % 16, 0);
                 assert_eq!(read_u64(&dm, sp), args.len() as u64);
@@ -2800,7 +2812,7 @@ mod test {
             }
 
             // Interior NUL rejected
-            let dm = DataMemory::new(0x1000);
+            let dm = DataMemory::new(0x1000).unwrap();
             assert_eq!(
                 Cpu::linux_stack(&dm, 0x1000, 0, 0, None, &["ok", "bad\0arg"]),
                 Err(CpuCreationError::InteriorNullArg)
