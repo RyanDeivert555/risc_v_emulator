@@ -1158,6 +1158,7 @@ impl Instruction {
                     extend: SignExtend::Zero,
                 }
             }
+            0x4 => unsupported_compressed(instr),
             0x5 => {
                 let imm = cld_sd_imm(instr);
 

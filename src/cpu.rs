@@ -286,12 +286,11 @@ fn read_c_string(dm: &DataMemory, addr: u64, max_len: usize) -> Result<String, E
     Err(ErrNo::ENAMETOOLONG)
 }
 
-fn read_iovecs(dm: &DataMemory, addr: u64, count: i32) -> Result<Vec<(u64, u64)>, ErrNo> {
-    const UIO_MAXIOV: i32 = 1024;
-    if !(0..=UIO_MAXIOV).contains(&count) {
+fn read_iovecs(dm: &DataMemory, addr: u64, count: u64) -> Result<Vec<(u64, u64)>, ErrNo> {
+    const UIO_MAXIOV: u64 = 1024;
+    if count > UIO_MAXIOV {
         return Err(ErrNo::EINVAL);
     }
-    let count = count as u64;
 
     let mut io_vecs = Vec::with_capacity(count as usize);
     let mut total_len = 0u64;
@@ -342,22 +341,16 @@ impl Cpu {
         }
     }
 
-    #[allow(unused, reason = "only used for testing")]
+    #[cfg(test)]
     pub fn new(
         instructions: &[u32],
         pc: u64,
         virtual_address: u64,
         ram_size: u64,
     ) -> Result<Self, CpuCreationError> {
-        let bytes = {
-            let ptr = instructions.as_ptr().cast();
-            let len = std::mem::size_of_val(instructions);
+        let bytes: Vec<u8> = instructions.iter().flat_map(|w| w.to_le_bytes()).collect();
 
-            // SAFETY: pointer is properly aligned with a correct length
-            unsafe { std::slice::from_raw_parts(ptr, len) }
-        };
-
-        Self::from_bytes(bytes, pc, virtual_address, ram_size)
+        Self::from_bytes(&bytes, pc, virtual_address, ram_size)
     }
 
     pub fn from_bytes(
@@ -668,10 +661,12 @@ impl Cpu {
         args: &[&str],
     ) -> Result<u64, CpuCreationError> {
         debug_assert!(ram_size.is_multiple_of(16));
+        let oom_overflow = || CpuCreationError::OutOfRam {
+            current: ram_size,
+            required: u64::MAX,
+        };
 
-        fn align_up_16(n: u64) -> u64 {
-            n.checked_next_multiple_of(16).unwrap_or(!15)
-        }
+        let align_up_16 = |n: u64| n.checked_next_multiple_of(16).ok_or_else(oom_overflow);
 
         const fn ext_bit(letter: u8) -> u64 {
             1 << (letter - b'a')
@@ -723,18 +718,28 @@ impl Cpu {
                 return Err(CpuCreationError::InteriorNullArg);
             }
 
-            let len = (raw.len() as u64).saturating_add(1);
-            total_string_bytes = total_string_bytes.saturating_add(len);
+            let len = (raw.len() as u64).checked_add(1).ok_or_else(oom_overflow)?;
+            total_string_bytes = total_string_bytes
+                .checked_add(len)
+                .ok_or_else(oom_overflow)?;
         }
 
         let table_size = (8 + 8 * (args.len() + 1) + 8 + 16 * AUXV_LEN) as u64;
         let aligned_payload_bytes = total_string_bytes
-            .saturating_add(random_bytes.len() as _)
-            .checked_next_multiple_of(8)
-            .unwrap_or(!7);
-        let stack_footprint = align_up_16(aligned_payload_bytes.saturating_add(table_size));
-        let min_sp = align_up_16(stack_floor);
-        let required = align_up_16(min_sp.saturating_add(stack_footprint));
+            .checked_add(random_bytes.len() as _)
+            .and_then(|n| n.checked_next_multiple_of(8))
+            .ok_or_else(oom_overflow)?;
+        let stack_footprint = align_up_16(
+            aligned_payload_bytes
+                .checked_add(table_size)
+                .ok_or_else(oom_overflow)?,
+        )?;
+        let min_sp = align_up_16(stack_floor)?;
+        let required = align_up_16(
+            min_sp
+                .checked_add(stack_footprint)
+                .ok_or_else(oom_overflow)?,
+        )?;
 
         if ram_size < required {
             return Err(CpuCreationError::OutOfRam {
@@ -895,35 +900,75 @@ impl Cpu {
         const O_EXCL: u32 = 0x0080;
         const O_TRUNC: u32 = 0x0200;
         const O_APPEND: u32 = 0x0400;
+        const O_DIRECTORY: u32 = 0x10000;
 
         let create = (flags & O_CREAT) != 0;
         let excl = (flags & O_EXCL) != 0;
         let trunc = (flags & O_TRUNC) != 0;
         let append = (flags & O_APPEND) != 0;
+        let directory = (flags & O_DIRECTORY) != 0;
 
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(file_mode.can_read());
-        if file_mode.can_write() {
-            opts.write(true).append(append).truncate(trunc);
-        }
-
-        if create && excl {
-            opts.create_new(true);
-        } else if create {
-            opts.create(true);
+        if directory && create {
+            return Err(ErrNo::EISDIR);
         }
 
         #[cfg(unix)]
-        if create {
-            use std::os::unix::fs::OpenOptionsExt;
+        let mode = self.register_file.read(RegisterFile::A3) as u32;
 
-            let mode = self.register_file.read(RegisterFile::A3) as u32;
-            opts.mode(mode & 0o777);
+        let apply_mode = |opts: &mut std::fs::OpenOptions| {
+            #[cfg(unix)]
+            if create {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(mode & 0o777);
+            }
+        };
+
+        let fd = if create && !file_mode.can_write() {
+            if excl {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.read(true).write(true).create_new(true);
+                apply_mode(&mut opts);
+
+                self.syscall_context.open(&path, opts, file_mode)?
+            } else {
+                let mut ro = std::fs::OpenOptions::new();
+                ro.read(true);
+
+                match self.syscall_context.open(&path, ro, file_mode) {
+                    Ok(fd) => fd,
+                    Err(ErrNo::ENOENT) => {
+                        let mut opts = std::fs::OpenOptions::new();
+                        opts.read(true).write(true).create_new(true);
+                        apply_mode(&mut opts);
+
+                        self.syscall_context.open(&path, opts, file_mode)?
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(file_mode.can_read());
+            if file_mode.can_write() {
+                opts.write(true).append(append).truncate(trunc);
+            }
+            if create && excl {
+                opts.create_new(true);
+            } else if create {
+                opts.create(true);
+            }
+            apply_mode(&mut opts);
+
+            self.syscall_context.open(&path, opts, file_mode)?
+        };
+
+        if directory && self.syscall_context.dir_path(fd).is_err() {
+            let _ = self.syscall_context.close(fd);
+
+            return Err(ErrNo::ENOTDIR);
         }
 
-        self.syscall_context
-            .open(&path, opts, file_mode)
-            .map(|fd| fd as u64)
+        Ok(fd as _)
     }
 
     fn sys_close(&mut self) -> Result<u64, ErrNo> {
@@ -951,7 +996,9 @@ impl Cpu {
         self.syscall_context.seek(fd, seek_from)
     }
 
-    fn sys_read(&mut self, scratch: &mut [u8]) -> Result<u64, ErrNo> {
+    fn sys_read(&mut self) -> Result<u64, ErrNo> {
+        let mut scratch = [0u8; SYS_SCRATCH_SIZE];
+
         let fd = self.register_file.read(RegisterFile::A0) as Fd;
         if !self.syscall_context.is_readable(fd) {
             return Err(ErrNo::EBADF);
@@ -975,7 +1022,9 @@ impl Cpu {
         Ok(bytes_read)
     }
 
-    fn sys_write(&mut self, scratch: &mut [u8]) -> Result<u64, ErrNo> {
+    fn sys_write(&mut self) -> Result<u64, ErrNo> {
+        let mut scratch = [0u8; SYS_SCRATCH_SIZE];
+
         let fd = self.register_file.read(RegisterFile::A0) as Fd;
         if !self.syscall_context.is_writable(fd) {
             return Err(ErrNo::EBADF);
@@ -995,14 +1044,16 @@ impl Cpu {
         self.syscall_context.write(fd, &scratch[..clamped_len])
     }
 
-    fn sys_readv(&mut self, scratch: &mut [u8]) -> Result<u64, ErrNo> {
+    fn sys_readv(&mut self) -> Result<u64, ErrNo> {
+        let mut scratch = [0u8; SYS_SCRATCH_SIZE];
+
         let fd = self.register_file.read(RegisterFile::A0) as Fd;
         if !self.syscall_context.is_readable(fd) {
             return Err(ErrNo::EBADF);
         }
 
         let addr = self.register_file.read(RegisterFile::A1);
-        let count = self.register_file.read(RegisterFile::A2) as i32;
+        let count = self.register_file.read(RegisterFile::A2);
         if count == 0 {
             return Ok(0);
         }
@@ -1047,14 +1098,16 @@ impl Cpu {
         }
     }
 
-    fn sys_writev(&mut self, scratch: &mut [u8]) -> Result<u64, ErrNo> {
+    fn sys_writev(&mut self) -> Result<u64, ErrNo> {
+        let mut scratch = [0u8; SYS_SCRATCH_SIZE];
+
         let fd = self.register_file.read(RegisterFile::A0) as Fd;
         if !self.syscall_context.is_writable(fd) {
             return Err(ErrNo::EBADF);
         }
 
         let addr = self.register_file.read(RegisterFile::A1);
-        let count = self.register_file.read(RegisterFile::A2) as i32;
+        let count = self.register_file.read(RegisterFile::A2);
         if count == 0 {
             return Ok(0);
         }
@@ -1142,9 +1195,6 @@ impl Cpu {
     fn syscall(&mut self) -> Result<ExecutionResult, CpuStepError> {
         let sys = self.register_file.read(RegisterFile::A7);
 
-        // TODO: make buffers local to functions?
-        let mut scratch = [0u8; SYS_SCRATCH_SIZE];
-
         // https://syscall.sh/riscv64/
         // https://www.chromium.org/chromium-os/developer-library/reference/linux-constants/errnos/
         let result = match sys {
@@ -1152,10 +1202,10 @@ impl Cpu {
             56 => self.sys_openat(),
             57 => self.sys_close(),
             62 => self.sys_lseek(),
-            63 => self.sys_read(&mut scratch),
-            64 => self.sys_write(&mut scratch),
-            65 => self.sys_readv(&mut scratch),
-            66 => self.sys_writev(&mut scratch),
+            63 => self.sys_read(),
+            64 => self.sys_write(),
+            65 => self.sys_readv(),
+            66 => self.sys_writev(),
             93 | 94 => {
                 let status_code = self.register_file.read(RegisterFile::A0);
 
@@ -1297,6 +1347,7 @@ impl Cpu {
             Instruction::ECall => {
                 let result = self.syscall()?;
                 self.pc = next_pc;
+                self.reservation_set = None;
 
                 return Ok(result);
             }
@@ -1702,1934 +1753,1458 @@ impl Cpu {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::data_memory::*;
-    // https://luplab.gitlab.io/rvcodecjs/#q=ld&abi=false&isa=AUTO
+    use std::collections::HashSet;
+    use tempfile::tempdir;
 
-    #[test]
-    #[should_panic]
-    fn invalid_program() {
-        let program = [0xdeadbeef, 0xeefeff, 0xf00];
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        cpu.run().unwrap();
-    }
+    /// Shared encoders, memory helpers, and a single reusable ELF64 builder.
+    mod helpers {
+        use super::*;
 
-    #[test]
-    fn arithmetic() {
-        let program = [
-            0x00500093, // addi x1, x0, 5
-            0x00a00113, // addi x2, x0, 10
-            0x002080b3, // add x1, x1, x2
-        ];
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        // For testing
-        cpu.register_file.write(RegisterFile::STACK_PTR, 0);
-        cpu.run_test(program.len()).unwrap();
+        pub const ECALL: u32 = 0x0000_0073;
+        pub const EBREAK: u32 = 0x0010_0073;
+        pub const ECALL_PC: u64 = 0x1000;
 
-        let value = cpu.register_file.read(1);
-        assert_eq!(value, 15);
+        pub const CSR_FFLAGS: u16 = 0x001;
+        pub const CSR_FRM: u16 = 0x002;
+        pub const CSR_FCSR: u16 = 0x003;
+        pub const CSR_INVALID: u16 = 0x999;
 
-        let program = [
-            0x00500093, // addi x1, x0, 5
-            0x00a00113, // addi x2, x0, 10
-            0x402080b3, // sub x1, x1, x2
-        ];
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        // For testing
-        cpu.register_file.write(RegisterFile::STACK_PTR, 0);
-        cpu.run_test(program.len()).unwrap();
+        pub const SYS_IOCTL: u64 = 29;
+        pub const SYS_OPENAT: u64 = 56;
+        pub const SYS_CLOSE: u64 = 57;
+        pub const SYS_LSEEK: u64 = 62;
+        pub const SYS_READ: u64 = 63;
+        pub const SYS_WRITE: u64 = 64;
+        pub const SYS_READV: u64 = 65;
+        pub const SYS_WRITEV: u64 = 66;
+        pub const SYS_EXIT: u64 = 93;
+        pub const SYS_EXIT_GROUP: u64 = 94;
+        pub const SYS_SET_TID_ADDRESS: u64 = 96;
+        pub const SYS_BRK: u64 = 214;
 
-        let value = cpu.register_file.read(1);
-        assert_eq!(value, (5i64 - 10).cast_unsigned());
+        pub const AT_FDCWD: u64 = (-100i64).cast_unsigned();
+        pub const UIO_MAXIOV: u64 = 1024;
+        pub const O_RDONLY: u64 = 0;
+        pub const O_RDWR: u64 = 2;
+        pub const O_CREAT: u64 = 0o100;
+        pub const O_EXCL: u64 = 0o200;
+        pub const O_TRUNC: u64 = 0o1000;
+        pub const O_DIRECTORY: u64 = 0x10000;
 
-        let program = [
-            0x00a00093, // addi x1, x0, 10
-            0x00a00113, // addi x2, x0, 10
-            0x0020f0b3, // and x1, x1, x2
-        ];
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        // For testing
-        cpu.register_file.write(RegisterFile::STACK_PTR, 0);
-        cpu.run_test(program.len()).unwrap();
-
-        let value = cpu.register_file.read(1);
-        assert_eq!(value, 10);
-    }
-
-    #[test]
-    fn load_and_store() {
-        // misaligned load, which is ok for non-atomic loads
-        let program = [
-            0x00a00093, // addi x1, x0, 10
-            0x0000a103, // lw x2, 0(x1)
-        ];
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        // For testing
-        cpu.register_file.write(RegisterFile::STACK_PTR, 0);
-        assert!(cpu.run_test(program.len()).is_ok());
-
-        let program = [
-            0x00c00093, // addi x1, x0, 12
-            0x06400113, // addi x2, x0, 100
-            0x0020a023, // sw x2, 0(x1)
-        ];
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        // For testing
-        cpu.register_file.write(RegisterFile::STACK_PTR, 0);
-        cpu.run_test(program.len()).unwrap();
-
-        // Mimic lw
-        let value = cpu
-            .data_memory
-            .read(12, DataSize::Word, SignExtend::Msb)
-            .unwrap();
-        assert_eq!(value, 100);
-
-        // out of bounds load
-        let program = [
-            0x01400093, // addi x1, x0, 20
-            0x0000a103, // lw x2, 0(x1)
-        ];
-        let mut cpu = Cpu::new(&program, 0, 0, 16).unwrap();
-        // For testing
-        cpu.register_file.write(RegisterFile::STACK_PTR, 0);
-        assert!(
-            cpu.run_test(program.len()).unwrap_err()
-                == CpuStepError::DataMemory(AddrError::OutOfRange { addr: 20 })
-        );
-    }
-
-    #[test]
-    fn exit() {
-        let program = [
-            0x05d00893, // addi a7, x0, 93
-            0x00900513, // addi a0, x0, 9
-            0x00000073, // ecall
-        ];
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        let result = cpu.run_test(program.len()).unwrap();
-
-        assert_eq!(result, ExecutionResult::Exit(9));
-    }
-
-    #[test]
-    fn cpu_creation_and_stack_init() {
-        // ram_size must be a multiple of 16
-        assert!(matches!(
-            Cpu::from_flat_binary(&[], 18),
-            Err(CpuCreationError::RamMisalign)
-        ));
-
-        let ram_size = 1 << 12;
-        // Pad instructions for a valid code segment
-        let cpu = Cpu::from_flat_binary(&[0x0000, 0x0000], ram_size).unwrap();
-        assert_eq!(cpu.register_file.read(RegisterFile::STACK_PTR), ram_size);
-        assert_eq!(cpu.pc, 0);
-    }
-
-    #[test]
-    fn rv64_word_and_shift_operations() {
-        let program = [
-            0xfff00093, // addi x1, x0, -1
-            0x0010811b, // addiw x2, x1, 1 -> 0
-            0x800001b7, // lui x3, 0x80000 -> 0xffffffff_80000000
-            0xfff1821b, // addiw x4, x3, -1 -> 0x00000000_7fffffff (32-bit wrap + sign-ext)
-            0xff000293, // addi x5, x0, -16
-            0x00200313, // addi x6, x0, 2
-            0x0062d3bb, // srlw x7, x5, x6 -> 0x3ffffffc
-            0x4062d43b, // sraw x8, x5, x6 -> -4 (0xffffffff_fffffffc)
-            0x0062a4b3, // slt x9, x5, x6 -> 1 (signed: -16 < 2)
-            0x0062b533, // sltu x10, x5, x6 -> 0 (unsigned: 0xfff..f0 > 2)
+        const ARG_REGS: [u8; 6] = [
+            RegisterFile::A0,
+            RegisterFile::A1,
+            RegisterFile::A2,
+            RegisterFile::A3,
+            RegisterFile::A4,
+            RegisterFile::A5,
         ];
 
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        cpu.run_test(program.len()).unwrap();
+        // --- RISC-V 32-bit instruction encoders ---
 
-        assert_eq!(cpu.register_file.read(2), 0);
-        assert_eq!(cpu.register_file.read(4), 0x7fffffff);
-        assert_eq!(cpu.register_file.read(7), 0x3ffffffc);
-        assert_eq!(cpu.register_file.read(8), (-4i64).cast_unsigned());
-        assert_eq!(cpu.register_file.read(9), 1);
-        assert_eq!(cpu.register_file.read(10), 0);
-    }
-
-    #[test]
-    fn upper_immediates() {
-        let program = [
-            0x123450b7, // lui x1, 0x12345 -> 0x12345000
-            0x80000137, // lui x2, 0x80000 -> 0xffffffff_80000000
-            0x00001197, // auipc x3, 0x1 -> pc (8) + 0x1000 = 0x1008
-        ];
-
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        cpu.run_test(program.len()).unwrap();
-
-        assert_eq!(cpu.register_file.read(1), 0x12345000);
-        assert_eq!(cpu.register_file.read(2), 0xffffffff_80000000);
-        assert_eq!(cpu.register_file.read(3), 0x1008);
-    }
-
-    #[test]
-    fn branches() {
-        let program = [
-            0xfff00093, // 0x00: addi x1, x0, -1
-            0x00100113, // 0x04: addi x2, x0, 1
-            0x0020e663, // 0x08: bltu x1, x2, +12 (not taken: -1u > 1u)
-            0x0020c463, // 0x0c: blt x1, x2, +8 (taken: -1 < 1 -> jumps to 0x14)
-            0x06300193, // 0x10: addi x3, x0, 99 (skipped)
-            0x02a00213, // 0x14: addi x4, x0, 42 (executed)
-        ];
-
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        cpu.run_test(5).unwrap();
-
-        assert_eq!(cpu.register_file.read(3), 0);
-        assert_eq!(cpu.register_file.read(4), 42);
-    }
-
-    #[test]
-    fn jumps_jal_and_jalr() {
-        let program = [
-            0x008000ef, // 0x00: jal x1, +8 (x1 = 0x04, jumps to 0x08)
-            0x06300113, // 0x04: addi x2, x0, 99 (skipped)
-            0x01400193, // 0x08: addi x3, x0, 20 (x3 = 20)
-            0x001181e7, // 0x0c: jalr x3, 1(x3) (target = (20+1) & !1 = 0x14, x3 = 0x10)
-            0x06300213, // 0x10: addi x4, x0, 99 (skipped)
-            0x00700293, // 0x14: addi x5, x0, 7 (executed)
-        ];
-
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        cpu.run_test(4).unwrap();
-
-        assert_eq!(cpu.register_file.read(1), 0x04);
-        assert_eq!(cpu.register_file.read(3), 0x10);
-        assert_eq!(cpu.register_file.read(4), 0);
-        assert_eq!(cpu.register_file.read(5), 7);
-    }
-
-    #[test]
-    fn subword_loads_and_stores() {
-        let program = [
-            0x08000093, // addi x1, x0, 0x80
-            0x00100023, // sb x1, 0(x0)
-            0x00000103, // lb x2, 0(x0) -> sign-extended (-128)
-            0x00004183, // lbu x3, 0(x0) -> zero-extended (128)
-        ];
-
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        cpu.run_test(program.len()).unwrap();
-
-        assert_eq!(cpu.register_file.read(2), (-128i64).cast_unsigned());
-        assert_eq!(cpu.register_file.read(3), 0x80);
-    }
-
-    #[test]
-    fn non_zero_virtual_address_and_elf() {
-        // Non-zero base virtual address
-        let program = [
-            0x00000097, // 0x1000: auipc x1, 0 -> 0x1000
-            0x05d00893, // 0x1004: addi a7, x0, 93
-            0x00700513, // 0x1008: addi a0, x0, 7
-            0x00000073, // 0x100c: ecall
-        ];
-        let mut cpu = Cpu::new(&program, 0x1000, 0x1000, 1 << 12).unwrap();
-        assert_eq!(cpu.run().unwrap(), ExecutionResult::Exit(7));
-        assert_eq!(cpu.register_file.read(1), 0x1000);
-
-        // Reject invalid ELF header
-        assert!(matches!(
-            Cpu::from_elf(b"not an elf", 1 << 12),
-            Err(CpuCreationError::InvalidElf(InvalidElfError::Truncated))
-        ));
-
-        // Minimal valid 64-bit RISC-V ELF executable loaded at 0x1000
-        let code: Vec<u8> = [
-            0x02a00513u32, // addi a0, x0, 42
-            0x05d00893,    // addi a7, x0, 93
-            0x00000073,    // ecall
-        ]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-
-        // Header + program header + code
-        let mut elf = vec![0u8; 64 + 56 + code.len()];
-        elf[0..4].copy_from_slice(b"\x7fELF");
-        elf[4] = 2; // ELFCLASS64
-        elf[5] = 1; // ELFDATA2LSB
-        elf[6] = 1; // EI_VERSION (EV_CURRENT)
-        elf[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        elf[0x12..0x14].copy_from_slice(&0xf3u16.to_le_bytes()); // EM_RISCV
-        elf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // e_version (EV_CURRENT)
-        elf[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes()); // e_entry
-        elf[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-        elf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-        elf[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
-
-        // Program header (PT_LOAD, PF_R | PF_X)
-        let ph = &mut elf[64..120];
-        ph[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        ph[0x04..0x08].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
-        ph[0x08..0x10].copy_from_slice(&120u64.to_le_bytes()); // p_offset
-        ph[0x10..0x18].copy_from_slice(&0x1000u64.to_le_bytes()); // p_vaddr
-        ph[0x20..0x28].copy_from_slice(&(code.len() as u64).to_le_bytes()); // p_filesz
-        ph[0x28..0x30].copy_from_slice(&(code.len() as u64).to_le_bytes()); // p_memsz
-
-        elf[120..].copy_from_slice(&code);
-
-        let mut cpu = Cpu::from_elf(&elf, 1 << 16).unwrap();
-        assert_eq!(cpu.run().unwrap(), ExecutionResult::Exit(42));
-    }
-
-    const CSR_FFLAGS: u16 = 0x001;
-    const CSR_FRM: u16 = 0x002;
-    const CSR_FCSR: u16 = 0x003;
-    const CSR_INVALID: u16 = 0x999;
-
-    fn encode_csr(csr: u16, src: u8, funct3: u8, rd: u8) -> u32 {
-        ((u32::from(csr) & 0xfff) << 20)
-            | ((u32::from(src) & 0x1f) << 15)
-            | ((u32::from(funct3) & 0x7) << 12)
-            | ((u32::from(rd) & 0x1f) << 7)
-            | 0x73
-    }
-
-    fn csrrw(rd: u8, csr: u16, rs1: u8) -> u32 {
-        encode_csr(csr, rs1, 0b001, rd)
-    }
-    fn csrrs(rd: u8, csr: u16, rs1: u8) -> u32 {
-        encode_csr(csr, rs1, 0b010, rd)
-    }
-    fn csrrc(rd: u8, csr: u16, rs1: u8) -> u32 {
-        encode_csr(csr, rs1, 0b011, rd)
-    }
-    fn csrrwi(rd: u8, csr: u16, uimm: u8) -> u32 {
-        encode_csr(csr, uimm, 0b101, rd)
-    }
-    fn csrrsi(rd: u8, csr: u16, uimm: u8) -> u32 {
-        encode_csr(csr, uimm, 0b110, rd)
-    }
-    fn csrrci(rd: u8, csr: u16, uimm: u8) -> u32 {
-        encode_csr(csr, uimm, 0b111, rd)
-    }
-
-    #[test]
-    fn csr_fcsr_aliasing_and_upper_bit_masking() {
-        let program = [
-            csrrw(2, CSR_FCSR, 1), // fcsr = x1 & 0xff (0x6a -> frm=3, fflags=0x0a), x2 = old (0)
-            csrrs(3, CSR_FRM, 0),  // x3 = frm (3)
-            csrrs(4, CSR_FFLAGS, 0), // x4 = fflags (0x0a)
-            csrrwi(5, CSR_FRM, 0b11101), // frm = 0b101 (5), fflags unchanged, x5 = 3
-            csrrwi(6, CSR_FFLAGS, 0x1f), // fflags = 0x1f, frm unchanged, x6 = 0x0a
-            csrrs(7, CSR_FCSR, 0), // x7 = (5 << 5) | 0x1f = 0xbf
-            // With frm == 5, writing 0xFFFF to fflags must mask to 0x1f and leave frm == 5
-            csrrw(0, CSR_FFLAGS, 8), // x8 = 0xFFFF
-        ];
-        let mut cpu = Cpu::new(&program, 0, 0, 1024).unwrap();
-        // Upper 56 bits must be masked off on write
-        cpu.register_file.write(1, 0xFFFF_FFFF_FFFF_FF6A);
-
-        for _ in 0..program.len() {
-            cpu.step().unwrap();
+        pub const fn r_type(
+            opcode: u32,
+            rd: u8,
+            funct3: u32,
+            rs1: u8,
+            rs2: u8,
+            funct7: u32,
+        ) -> u32 {
+            (funct7 << 25)
+                | ((rs2 as u32) << 20)
+                | ((rs1 as u32) << 15)
+                | (funct3 << 12)
+                | ((rd as u32) << 7)
+                | opcode
         }
 
-        assert_eq!(cpu.register_file.read(2), 0x00);
-        assert_eq!(cpu.register_file.read(3), 0b011);
-        assert_eq!(cpu.register_file.read(4), 0x0a);
-        assert_eq!(cpu.register_file.read(5), 0b011);
-        assert_eq!(cpu.register_file.read(6), 0x0a);
-        assert_eq!(cpu.register_file.read(7), 0xbf);
-    }
-
-    #[test]
-    fn csrrw_atomic_swap_when_rd_equals_rs1() {
-        let program = [
-            csrrwi(0, CSR_FCSR, 0x15), // seed fcsr = 0x15
-            csrrw(1, CSR_FCSR, 1),     // swap x1 (0x42) and fcsr (0x15)
-            csrrs(2, CSR_FCSR, 0),     // verify fcsr == 0x42
-        ];
-        let mut cpu = Cpu::new(&program, 0, 0, 1024).unwrap();
-        cpu.register_file.write(1, 0x42);
-
-        for _ in 0..program.len() {
-            cpu.step().unwrap();
+        pub const fn i_type(opcode: u32, rd: u8, funct3: u32, rs1: u8, imm: i32) -> u32 {
+            (((imm as u32) & 0xfff) << 20)
+                | ((rs1 as u32) << 15)
+                | (funct3 << 12)
+                | ((rd as u32) << 7)
+                | opcode
         }
 
-        assert_eq!(cpu.register_file.read(1), 0x15);
-        assert_eq!(cpu.register_file.read(2), 0x42);
-    }
-
-    #[test]
-    fn csrrw_with_rd_zero_still_writes_and_validates() {
-        let program = [
-            csrrw(0, CSR_FCSR, 1),    // csrw fcsr, x1 -> must write even though rd == x0
-            csrrs(2, CSR_FCSR, 0),    // verify write took effect
-            csrrw(0, CSR_INVALID, 1), // invalid CSR must still trap when rd == x0
-        ];
-        let mut cpu = Cpu::new(&program, 0, 0, 1024).unwrap();
-        cpu.register_file.write(1, 0x33);
-
-        cpu.step().unwrap();
-        cpu.step().unwrap();
-        assert_eq!(cpu.register_file.read(0), 0);
-        assert_eq!(cpu.register_file.read(2), 0x33);
-
-        assert!(matches!(
-            cpu.step(),
-            Err(CpuStepError::IllegalInstruction { .. })
-        ));
-    }
-
-    #[test]
-    fn csrrs_and_csrrc_bit_operations() {
-        let program = [
-            csrrsi(1, CSR_FFLAGS, 0b10101), // x1 = 0x00, fflags = 0x15
-            csrrci(2, CSR_FFLAGS, 0b00110), // x2 = 0x15, fflags = 0x11
-            csrrs(4, CSR_FCSR, 3),          // x4 = 0x11, fcsr = 0x11 | 0x68 = 0x79
-            csrrc(6, CSR_FCSR, 5),          // x6 = 0x79, fcsr = 0x79 & !0x50 = 0x29
-            csrrs(7, CSR_FCSR, 0),          // x7 = 0x29
-        ];
-        let mut cpu = Cpu::new(&program, 0, 0, 1024).unwrap();
-        cpu.register_file.write(3, 0x68);
-        cpu.register_file.write(5, 0x50);
-
-        for _ in 0..program.len() {
-            cpu.step().unwrap();
+        pub const fn s_type(opcode: u32, funct3: u32, rs1: u8, rs2: u8, imm: i32) -> u32 {
+            let u = imm as u32;
+            (((u >> 5) & 0x7f) << 25)
+                | ((rs2 as u32) << 20)
+                | ((rs1 as u32) << 15)
+                | (funct3 << 12)
+                | ((u & 0x1f) << 7)
+                | opcode
         }
 
-        assert_eq!(cpu.register_file.read(1), 0x00);
-        assert_eq!(cpu.register_file.read(2), 0x15);
-        assert_eq!(cpu.register_file.read(4), 0x11);
-        assert_eq!(cpu.register_file.read(6), 0x79);
-        assert_eq!(cpu.register_file.read(7), 0x29);
-    }
-
-    #[test]
-    fn csrrs_and_csrrc_always_read_even_with_rd_and_source_zero() {
-        // Even with rd == x0 and rs1 == x0 (or imm == 0), ReadSet/ReadClear must
-        // still perform the CSR read and trap on unimplemented CSRs.
-        let cases = [
-            csrrs(0, CSR_INVALID, 0),
-            csrrc(0, CSR_INVALID, 0),
-            csrrsi(0, CSR_INVALID, 0),
-            csrrci(0, CSR_INVALID, 0),
-        ];
-
-        for instr in cases {
-            let mut cpu = Cpu::new(&[instr], 0, 0, 1024).unwrap();
-            assert!(matches!(
-                cpu.step(),
-                Err(CpuStepError::IllegalInstruction { .. })
-            ));
+        pub const fn b_type(funct3: u32, rs1: u8, rs2: u8, imm: i32) -> u32 {
+            let u = imm as u32;
+            (((u >> 12) & 1) << 31)
+                | (((u >> 5) & 0x3f) << 25)
+                | ((rs2 as u32) << 20)
+                | ((rs1 as u32) << 15)
+                | (funct3 << 12)
+                | (((u >> 1) & 0xf) << 8)
+                | (((u >> 11) & 1) << 7)
+                | 0x63
         }
-    }
 
-    #[test]
-    fn invalid_csr_trap_does_not_clobber_rd_or_advance_pc() {
-        let program = [csrrw(1, CSR_INVALID, 2)];
-        let mut cpu = Cpu::new(&program, 0, 0, 1024).unwrap();
-        cpu.register_file.write(1, 0xDEAD_BEEF);
-        cpu.register_file.write(2, 0x1234);
+        pub const fn csr_insn(csr: u16, src: u8, funct3: u32, rd: u8) -> u32 {
+            (((csr as u32) & 0xfff) << 20)
+                | (((src as u32) & 0x1f) << 15)
+                | ((funct3 & 0x7) << 12)
+                | (((rd as u32) & 0x1f) << 7)
+                | 0x73
+        }
 
-        assert!(matches!(
-            cpu.step(),
-            Err(CpuStepError::IllegalInstruction { pc: 0, .. })
-        ));
-        assert_eq!(cpu.register_file.read(1), 0xDEAD_BEEF);
-        assert_eq!(cpu.pc, 0);
-    }
+        pub const fn csrrw(rd: u8, csr: u16, rs1: u8) -> u32 {
+            csr_insn(csr, rs1, 0b001, rd)
+        }
+        pub const fn csrrs(rd: u8, csr: u16, rs1: u8) -> u32 {
+            csr_insn(csr, rs1, 0b010, rd)
+        }
+        pub const fn csrrc(rd: u8, csr: u16, rs1: u8) -> u32 {
+            csr_insn(csr, rs1, 0b011, rd)
+        }
+        pub const fn csrrwi(rd: u8, csr: u16, uimm: u8) -> u32 {
+            csr_insn(csr, uimm, 0b101, rd)
+        }
+        pub const fn csrrsi(rd: u8, csr: u16, uimm: u8) -> u32 {
+            csr_insn(csr, uimm, 0b110, rd)
+        }
+        pub const fn csrrci(rd: u8, csr: u16, uimm: u8) -> u32 {
+            csr_insn(csr, uimm, 0b111, rd)
+        }
 
-    #[test]
-    fn writing_reserved_frm_succeeds_then_traps_on_dyn_fp_op() {
-        // fadd.s f0, f1, f2 with rm = DYN (0b111)
-        let fadd_s_dyn = (2 << 20) | (1 << 15) | (0b111 << 12) | 0x53;
-        let program = [
-            csrrwi(0, CSR_FRM, 0b101), // reserved frm is legal to write via CSR
-            csrrs(1, CSR_FRM, 0),      // reads back as 5
-            fadd_s_dyn,                // traps when DYN consumes reserved frm
-        ];
-        let mut cpu = Cpu::new(&program, 0, 0, 1024).unwrap();
+        pub const fn amo_insn(funct5: u32, width_f3: u32, rd: u8, rs1: u8, rs2: u8) -> u32 {
+            r_type(0x2f, rd, width_f3, rs1, rs2, funct5 << 2)
+        }
 
-        cpu.step().unwrap();
-        cpu.step().unwrap();
-        assert_eq!(cpu.register_file.read(1), 0b101);
+        // --- DataMemory & syscall helpers ---
 
-        assert!(matches!(
-            cpu.step(),
-            Err(CpuStepError::IllegalInstruction { .. })
-        ));
-    }
-}
+        pub fn read_u64(dm: &DataMemory, addr: u64) -> u64 {
+            dm.read(addr, DataSize::DoubleWord, SignExtend::Zero)
+                .expect("valid doubleword read")
+        }
 
-#[cfg(test)]
-mod rv64gc_elf_test {
-    use super::*;
+        pub fn read_bytes(dm: &DataMemory, addr: u64, len: usize) -> Vec<u8> {
+            let mut buf = vec![0u8; len];
+            dm.read_into(addr, &mut buf).expect("valid byte read");
+            buf
+        }
 
-    fn write_phdr(buf: &mut [u8], flags: u32, offset: u64, vaddr: u64, size: u64) {
-        buf[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        buf[4..8].copy_from_slice(&flags.to_le_bytes());
-        buf[8..16].copy_from_slice(&offset.to_le_bytes());
-        buf[16..24].copy_from_slice(&vaddr.to_le_bytes());
-        buf[24..32].copy_from_slice(&vaddr.to_le_bytes()); // p_paddr
-        buf[32..40].copy_from_slice(&size.to_le_bytes()); // p_filesz
-        buf[40..48].copy_from_slice(&size.to_le_bytes()); // p_memsz
-        buf[48..56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
-    }
-
-    fn build_rv64_elf(text_vaddr: u64, data_vaddr: u64, text: &[u8], data_size: usize) -> Vec<u8> {
-        let mut elf = vec![0u8; 0x2000 + data_size];
-
-        // 64-byte ELF64 header (little-endian, ET_EXEC, EM_RISCV)
-        elf[0..4].copy_from_slice(b"\x7fELF");
-        elf[4] = 2; // ELFCLASS64
-        elf[5] = 1; // ELFDATA2LSB
-        elf[6] = 1; // EV_CURRENT
-        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        elf[18..20].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
-        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-        elf[24..32].copy_from_slice(&text_vaddr.to_le_bytes()); // e_entry
-        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-        elf[48..52].copy_from_slice(&0x5u32.to_le_bytes()); // e_flags (RVC | D-ABI)
-        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
-        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
-
-        write_phdr(&mut elf[64..120], 5, 0x1000, text_vaddr, text.len() as u64); // PF_R | PF_X
-        write_phdr(&mut elf[120..176], 6, 0x2000, data_vaddr, data_size as u64); // PF_R | PF_W
-
-        elf[0x1000..0x1000 + text.len()].copy_from_slice(text);
-
-        elf
-    }
-
-    #[test]
-    fn elf_rv64gc_all_extensions_end_to_end() {
-        let mut code = Vec::new();
-        let emit32 = |buf: &mut Vec<u8>, w: u32| buf.extend_from_slice(&w.to_le_bytes());
-        let emit16 = |buf: &mut Vec<u8>, h: u16| buf.extend_from_slice(&h.to_le_bytes());
-
-        // --- RV64I + RV64C (mixed 16/32-bit, straddling 2-byte boundaries) ---
-        emit32(&mut code, 0x0000_2a37); // 0x1000: lui    x20, 2             -> x20 = 0x2000 (.data)
-        emit16(&mut code, 0x42a9); // 0x1004: c.li   x5, 10             -> x5  = 10
-        emit32(&mut code, 0xffd2_8313); // 0x1006: addi   x6, x5, -3         -> x6  = 7 (2-byte aligned!)
-        emit16(&mut code, 0x929a); // 0x100a: c.add  x5, x6             -> x5  = 17
-        emit32(&mut code, 0x0022_9393); // 0x100c: slli   x7, x5, 2          -> x7  = 68
-        emit32(&mut code, 0x4053_043b); // 0x1010: subw   x8, x6, x5         -> x8  = -10
-
-        // --- RV64M ---
-        emit32(&mut code, 0x0262_84b3); // 0x1014: mul    x9, x5, x6         -> x9  = 119
-        emit32(&mut code, 0x0264_c5b3); // 0x1018: div    x11, x9, x6        -> x11 = 17
-        emit32(&mut code, 0x0263_e633); // 0x101c: rem    x12, x7, x6        -> x12 = 5
-
-        // --- RV64I Loads/Stores + RV64A (AMO, LR, SC) ---
-        emit32(&mut code, 0x009a_3023); // 0x1020: sd       x9, 0(x20)       -> mem[0x2000] = 119
-        emit32(&mut code, 0x000a_3683); // 0x1024: ld       x13, 0(x20)      -> x13 = 119
-        emit32(&mut code, 0x006a_372f); // 0x1028: amoadd.d x14, x6, (x20)   -> x14 = 119, mem[0x2000] = 126
-        emit32(&mut code, 0x100a_37af); // 0x102c: lr.d     x15, (x20)       -> x15 = 126
-        emit32(&mut code, 0x185a_382f); // 0x1030: sc.d     x16, x5, (x20)   -> x16 = 0, mem[0x2000] = 17
-
-        // --- RV64F + RV64D + Zicsr ---
-        emit32(&mut code, 0xd222_80d3); // 0x1034: fcvt.d.l f1, x5, rne      -> f1 = 17.0
-        emit32(&mut code, 0xd223_0153); // 0x1038: fcvt.d.l f2, x6, rne      -> f2 = 7.0
-        emit32(&mut code, 0x0a20_f1c3); // 0x103c: fmadd.d  f3, f1, f2, f1, dyn -> f3 = 136.0
-        emit32(&mut code, 0x4011_8253); // 0x1040: fcvt.s.d f4, f3, rne      -> f4 = 136.0_f32
-        emit32(&mut code, 0x1a20_82d3); // 0x1044: fdiv.d   f5, f1, f2, rne  -> inexact (sets fflags.NX)
-        emit32(&mut code, 0x0010_2973); // 0x1048: csrrs    x18, fflags, x0  -> x18 = 1 (NX)
-        emit32(&mut code, 0x003a_3427); // 0x104c: fsd      f3, 8(x20)       -> mem[0x2008] = 136.0
-        emit32(&mut code, 0x008a_3307); // 0x1050: fld      f6, 8(x20)       -> f6 = 136.0
-        emit32(&mut code, 0xc223_09d3); // 0x1054: fcvt.l.d x19, f6, rne     -> x19 = 136
-        emit32(&mut code, 0xc002_0ad3); // 0x1058: fcvt.w.s x21, f4, rne     -> x21 = 136
-
-        // --- Compressed branch + 2-byte-aligned JAL target ---
-        emit16(&mut code, 0xe011); // 0x105c: c.bnez x8, +4             -> taken to 0x1060
-        emit16(&mut code, 0x4981); // 0x105e: c.li   x19, 0             (skipped)
-        emit32(&mut code, 0x0060_00ef); // 0x1060: jal    x1, +6             -> x1 = 0x1064, jump to 0x1066
-        emit16(&mut code, 0x4a81); // 0x1064: c.li   x21, 0             (skipped)
-
-        // --- Exit (SYS_exit = 93, status = 0) ---
-        emit32(&mut code, 0x05d0_0893); // 0x1066: addi   x17, x0, 93        -> a7 = 93 (2-byte aligned!)
-        emit16(&mut code, 0x4501); // 0x106a: c.li   x10, 0             -> a0 = 0
-        emit32(&mut code, 0x0000_0073); // 0x106c: ecall
-
-        let elf_bytes = build_rv64_elf(0x1000, 0x2000, &code, 64);
-
-        let mut cpu = Cpu::from_elf(&elf_bytes, 1 << 20).unwrap();
-        cpu.run().unwrap();
-
-        // Verify integer, M, A, F, D, Zicsr, and C results
-        assert_eq!(cpu.register_file.read(1), 0x1064); // jal link address
-        assert_eq!(cpu.register_file.read(5), 17); // c.li + c.add
-        assert_eq!(cpu.register_file.read(6), 7); // 2-byte-aligned addi
-        assert_eq!(cpu.register_file.read(7), 68); // slli
-        assert_eq!(cpu.register_file.read(8), (-10i64).cast_unsigned()); // subw sign-extension
-        assert_eq!(cpu.register_file.read(9), 119); // mul
-        assert_eq!(cpu.register_file.read(10), 0); // exit code (c.li)
-        assert_eq!(cpu.register_file.read(11), 17); // div
-        assert_eq!(cpu.register_file.read(12), 5); // rem
-        assert_eq!(cpu.register_file.read(13), 119); // sd + ld
-        assert_eq!(cpu.register_file.read(14), 119); // amoadd.d old value
-        assert_eq!(cpu.register_file.read(15), 126); // lr.d saw updated value
-        assert_eq!(cpu.register_file.read(16), 0); // sc.d succeeded
-        assert_eq!(cpu.register_file.read(18), 1); // csrrs fflags (NX set by fdiv.d)
-        assert_eq!(cpu.register_file.read(19), 136); // fmadd.d + fsd + fld + fcvt.l.d + c.bnez taken
-        assert_eq!(cpu.register_file.read(21), 136); // fcvt.s.d + fcvt.w.s + jal taken
-
-        assert_eq!(
-            cpu.data_memory
-                .read(0x2000, DataSize::DoubleWord, SignExtend::Zero)
-                .unwrap(),
-            17
-        );
-        assert_eq!(
-            cpu.data_memory
-                .read(0x2008, DataSize::DoubleWord, SignExtend::Zero)
-                .unwrap(),
-            136.0f64.to_bits()
-        );
-    }
-
-    fn read_u64(dm: &DataMemory, addr: u64) -> u64 {
-        dm.read(addr, DataSize::DoubleWord, SignExtend::Zero)
-            .expect("valid doubleword read")
-    }
-
-    fn read_cstr(dm: &DataMemory, mut addr: u64) -> String {
-        let mut bytes = Vec::new();
-        loop {
-            let byte = dm
-                .read(addr, DataSize::Byte, SignExtend::Zero)
-                .expect("valid byte read") as u8;
-            if byte == 0 {
-                break;
+        pub fn read_cstr(dm: &DataMemory, mut addr: u64) -> String {
+            let mut bytes = Vec::new();
+            loop {
+                let byte = dm
+                    .read(addr, DataSize::Byte, SignExtend::Zero)
+                    .expect("valid byte read") as u8;
+                if byte == 0 {
+                    break;
+                }
+                bytes.push(byte);
+                addr += 1;
             }
-            bytes.push(byte);
-            addr += 1;
-        }
-        String::from_utf8(bytes).expect("valid UTF-8 argument string")
-    }
-
-    /// Builds a minimal valid RV64 ELF64 executable with a single PT_LOAD (PF_R | PF_X) segment.
-    fn build_test_elf64(vaddr: u64, entry: u64, code: &[u8], mem_size: u64) -> Vec<u8> {
-        let ehsize = 64u16;
-        let phentsize = 56u16;
-        let phoff = u64::from(ehsize);
-        let p_offset = phoff + u64::from(phentsize);
-
-        let mut elf = vec![0u8; p_offset as usize + code.len()];
-
-        // ELF64 header
-        elf[0..4].copy_from_slice(b"\x7fELF");
-        elf[4] = 2; // ELFCLASS64
-        elf[5] = 1; // ELFDATA2LSB
-        elf[6] = 1; // EV_CURRENT
-        elf[7] = 0; // ELFOSABI_SYSV
-        elf[8] = 0; // EI_ABIVERSION
-        elf[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        elf[0x12..0x14].copy_from_slice(&0xf3u16.to_le_bytes()); // EM_RISCV
-        elf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-        elf[0x18..0x20].copy_from_slice(&entry.to_le_bytes());
-        elf[0x20..0x28].copy_from_slice(&phoff.to_le_bytes());
-        elf[0x30..0x34].copy_from_slice(&0u32.to_le_bytes()); // e_flags
-        elf[0x34..0x36].copy_from_slice(&ehsize.to_le_bytes());
-        elf[0x36..0x38].copy_from_slice(&phentsize.to_le_bytes());
-        elf[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
-
-        // Program header (PT_LOAD, PF_R | PF_X)
-        let ph = &mut elf[64..120];
-        ph[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        ph[0x04..0x08].copy_from_slice(&0x5u32.to_le_bytes()); // PF_R | PF_X
-        ph[0x08..0x10].copy_from_slice(&p_offset.to_le_bytes());
-        ph[0x10..0x18].copy_from_slice(&vaddr.to_le_bytes());
-        ph[0x18..0x20].copy_from_slice(&vaddr.to_le_bytes());
-        ph[0x20..0x28].copy_from_slice(&(code.len() as u64).to_le_bytes());
-        ph[0x28..0x30].copy_from_slice(&mem_size.to_le_bytes());
-        ph[0x30..0x38].copy_from_slice(&0x1000u64.to_le_bytes());
-
-        elf[p_offset as usize..].copy_from_slice(code);
-
-        elf
-    }
-
-    fn read_auxv(dm: &DataMemory, mut addr: u64) -> Vec<(u64, u64)> {
-        let mut entries = Vec::new();
-        loop {
-            let key = read_u64(dm, addr);
-            let val = read_u64(dm, addr + 8);
-            if key == 0 && val == 0 {
-                break;
-            }
-            entries.push((key, val));
-            addr += 16;
-        }
-        entries
-    }
-
-    #[test]
-    fn linux_stack_lays_out_argc_argv_terminators_and_strings() {
-        let ram_size = 0x1000;
-        let max_vaddr = 0x100;
-        let args = ["./emu", "hello", "world"];
-        let dm = DataMemory::new(ram_size);
-
-        let sp = Cpu::linux_stack(&dm, ram_size, 0, max_vaddr, None, &args).expect("stack fits");
-
-        assert_eq!(sp % 16, 0);
-        assert!(sp >= max_vaddr);
-
-        // argc
-        assert_eq!(read_u64(&dm, sp), 3);
-
-        // argv pointers and NUL-terminated string payloads
-        for (i, expected_arg) in args.iter().enumerate() {
-            let ptr = read_u64(&dm, sp + 8 * (i as u64 + 1));
-            assert!(ptr > sp && ptr < ram_size);
-            assert_eq!(read_cstr(&dm, ptr), *expected_arg);
+            String::from_utf8(bytes).expect("valid UTF-8 string")
         }
 
-        let auxv = read_auxv(&dm, sp + 0x30);
-        assert!(auxv.contains(&(6, 4096))); // AT_PAGESZ
-        assert!(auxv.contains(&(16, 0x112D))); // AT_HWCAP (RV64GC)
-        assert!(auxv.contains(&(17, 100))); // AT_CLKTCK
-    }
+        pub fn write_cstr(dm: &DataMemory, addr: u64, s: &str) {
+            dm.write_bytes(addr, s.as_bytes()).unwrap();
+            dm.write(addr + s.len() as u64, 0, DataSize::Byte).unwrap();
+        }
 
-    #[test]
-    fn linux_stack_handles_empty_args() {
-        let ram_size = 0x1000;
-        let dm = DataMemory::new(ram_size);
-
-        let sp = Cpu::linux_stack(&dm, ram_size, 0, 0, None, &[]).expect("empty args fit");
-
-        assert_eq!(sp % 16, 0);
-        assert_eq!(read_u64(&dm, sp + 0x00), 0); // argc = 0
-        assert_eq!(read_u64(&dm, sp + 0x08), 0); // argv[0] = NULL
-        assert_eq!(read_u64(&dm, sp + 0x10), 0); // envp[0] = NULL
-        let auxv = read_auxv(&dm, sp + 0x18);
-        assert!(auxv.contains(&(6, 4096))); // AT_PAGESZ
-        assert!(!auxv.is_empty());
-    }
-
-    #[test]
-    fn linux_stack_maintains_16_byte_alignment_for_varied_arg_lengths() {
-        let cases: &[&[&str]] = &[
-            &[],
-            &[""],
-            &["a"],
-            &["ab"],
-            &["abc"],
-            &["a", "bc"],
-            &["a", "bc", "def"],
-            &["", "x", "yz", "wxyz"],
-        ];
-
-        for args in cases {
-            let ram_size = 0x1000;
-            let dm = DataMemory::new(ram_size);
-            let sp = Cpu::linux_stack(&dm, ram_size, 0, 0, None, args).expect("valid args");
-
-            assert_eq!(sp % 16, 0, "sp not 16-byte aligned for {:?}", args);
-            assert_eq!(read_u64(&dm, sp), args.len() as u64);
-
-            for (i, expected) in args.iter().enumerate() {
-                let ptr = read_u64(&dm, sp + 8 * (i as u64 + 1));
-                assert_eq!(read_cstr(&dm, ptr), *expected);
+        pub fn write_iovecs(dm: &DataMemory, addr: u64, vecs: &[(u64, u64)]) {
+            for (i, &(base, len)) in vecs.iter().enumerate() {
+                let entry = addr + (i as u64) * 16;
+                dm.write(entry, base, DataSize::DoubleWord).unwrap();
+                dm.write(entry + 8, len, DataSize::DoubleWord).unwrap();
             }
         }
-    }
 
-    #[test]
-    fn rejects_interior_nul_bytes() {
-        let dm = DataMemory::new(0x1000);
-        assert_eq!(
-            Cpu::linux_stack(&dm, 0x1000, 0, 0, None, &["ok", "bad\0arg"]),
-            Err(CpuCreationError::InteriorNullArg)
-        );
-
-        let elf = build_test_elf64(0x100, 0x100, &[0x01, 0x00], 2);
-        assert!(matches!(
-            Cpu::from_elf_with_args(&elf, 0x1000, &["bad\0arg"]),
-            Err(CpuCreationError::InteriorNullArg)
-        ));
-    }
-
-    #[test]
-    fn linux_stack_exact_oom_reports_exact_required_ram() {
-        let args = ["hello_world"];
-        let max_vaddr = 0x0F8;
-        let dm = DataMemory::new(0x100);
-
-        // 1. Capture the reported required size from an undersized RAM
-        let required = match Cpu::linux_stack(&dm, 0x100, 0, max_vaddr, None, &args) {
-            Err(CpuCreationError::OutOfRam {
-                current: 0x100,
-                required,
-            }) => required,
-            other => panic!("expected OutOfRam, got {:?}", other),
-        };
-        assert_eq!(required % 16, 0);
-
-        // 2. One 16-byte step below `required` must still fail with the exact same `required`
-        let dm_short = DataMemory::new(required - 16);
-        assert_eq!(
-            Cpu::linux_stack(&dm_short, required - 16, 0, max_vaddr, None, &args),
-            Err(CpuCreationError::OutOfRam {
-                current: required - 16,
-                required,
-            })
-        );
-
-        // 3. Exact `required` must succeed and land right on `min_sp` (0x100)
-        let dm_exact = DataMemory::new(required);
-        let sp = Cpu::linux_stack(&dm_exact, required, 0, max_vaddr, None, &args)
-            .expect("exact required ram succeeds");
-        assert_eq!(sp, 0x100);
-        let ptr = read_u64(&dm_exact, sp + 8);
-        assert_eq!(read_cstr(&dm_exact, ptr), "hello_world");
-    }
-
-    #[test]
-    fn from_elf_with_args_sets_up_stack_and_protects_bss() {
-        // Code: 2-byte c.nop at 0x1000, mem_size = 0x100 -> .bss covers 0x1002..0x1100
-        let elf = build_test_elf64(0x1000, 0x1000, &[0x01, 0x00], 0x100);
-        let args = ["guest", "--count", "42"];
-
-        // 0x1110 leaves only 16 bytes above max_vaddr (0x1100), forcing OutOfRam
-        let required = match Cpu::from_elf_with_args(&elf, 0x1110, &args) {
-            Err(CpuCreationError::OutOfRam { current, required }) => {
-                assert_eq!(current, 0x1110);
-                assert!(required > current);
-                required
-            }
-            other => panic!("expected OutOfRam, got {:?}", other),
-        };
-
-        // Retrying with the reported `required` size succeeds without touching .bss
-        let cpu =
-            Cpu::from_elf_with_args(&elf, required, &args).expect("exact required ram succeeds");
-
-        let sp = cpu.register_file.read(RegisterFile::STACK_PTR);
-        assert_eq!(cpu.pc, 0x1000);
-        assert_eq!(sp % 16, 0);
-        assert!(sp >= 0x1100);
-
-        // Verify .bss remained untouched (all zeroes)
-        for addr in 0x1002..0x1100 {
-            assert_eq!(
-                cpu.data_memory.read(addr, DataSize::Byte, SignExtend::Zero),
-                Ok(0)
+        pub fn assert_filled(dm: &DataMemory, addr: u64, len: usize, expected: u8) {
+            let buf = read_bytes(dm, addr, len);
+            assert!(
+                buf.iter().all(|&b| b == expected),
+                "expected 0x{expected:02x} across 0x{addr:x}..0x{:x}",
+                addr + len as u64
             );
         }
 
-        // Verify argc and argv round-trip
-        assert_eq!(read_u64(&cpu.data_memory, sp), 3);
-        for (i, expected) in args.iter().enumerate() {
-            let ptr = read_u64(&cpu.data_memory, sp + 8 * (i as u64 + 1));
-            assert_eq!(read_cstr(&cpu.data_memory, ptr), *expected);
+        pub fn auxv_from_stack(dm: &DataMemory, sp: u64) -> Vec<(u64, u64)> {
+            let argc = read_u64(dm, sp);
+            assert_eq!(read_u64(dm, sp + 8 * (argc + 1)), 0, "missing argv NULL");
+            assert_eq!(read_u64(dm, sp + 8 * (argc + 2)), 0, "missing envp NULL");
+
+            let mut addr = sp + 8 * (argc + 3);
+            let mut entries = Vec::new();
+            loop {
+                let key = read_u64(dm, addr);
+                let val = read_u64(dm, addr + 8);
+                if key == 0 && val == 0 {
+                    break;
+                }
+                entries.push((key, val));
+                addr += 16;
+            }
+            entries
         }
-        assert_eq!(read_u64(&cpu.data_memory, sp + 32), 0); // argv terminator
-        assert_eq!(read_u64(&cpu.data_memory, sp + 40), 0); // envp terminator
+
+        pub fn auxv_get(auxv: &[(u64, u64)], key: u64) -> u64 {
+            auxv.iter()
+                .find_map(|&(k, v)| (k == key).then_some(v))
+                .unwrap_or_else(|| panic!("missing auxv key {key}"))
+        }
+
+        pub fn assert_auxv_well_formed(auxv: &[(u64, u64)]) {
+            assert_eq!(auxv.len(), 16, "expected 16 non-NULL auxv entries");
+            let unique_keys: HashSet<u64> = auxv.iter().map(|&(k, _)| k).collect();
+            assert_eq!(unique_keys.len(), auxv.len(), "duplicate auxv keys found");
+        }
+
+        pub fn make_ecall_cpu(ram_size: u64) -> Cpu {
+            Cpu::new(&[ECALL], ECALL_PC, ECALL_PC, ram_size).unwrap()
+        }
+
+        pub fn make_elf_ecall_cpu(ram_size: u64, mem_size: u64) -> Cpu {
+            let elf = ElfBuilder::new(ECALL_PC)
+                .add_load(5, ECALL_PC, &ECALL.to_le_bytes(), mem_size, PAGE_SIZE)
+                .build();
+            Cpu::from_elf(&elf, ram_size).unwrap()
+        }
+
+        pub fn run_ecall(cpu: &mut Cpu, num: u64, args: [u64; 6]) -> u64 {
+            cpu.pc = ECALL_PC;
+            for (reg, val) in ARG_REGS.into_iter().zip(args) {
+                cpu.register_file.write(reg, val);
+            }
+            cpu.register_file.write(RegisterFile::A7, num);
+            cpu.step().unwrap();
+            cpu.register_file.read(RegisterFile::A0)
+        }
+
+        // --- Unified ELF64 builder ---
+
+        struct PhdrSpec {
+            p_type: u32,
+            flags: u32,
+            vaddr: u64,
+            data: Option<Vec<u8>>, // None => explicit file offset/size (e.g. mapped-header PHDR)
+            explicit_offset: u64,
+            file_size: u64,
+            mem_size: u64,
+            align: u64,
+        }
+
+        pub struct ElfBuilder {
+            e_type: u16,
+            e_flags: u32,
+            entry: u64,
+            phdrs: Vec<PhdrSpec>,
+        }
+
+        impl ElfBuilder {
+            pub fn new(entry: u64) -> Self {
+                Self {
+                    e_type: 2, // ET_EXEC
+                    e_flags: 0,
+                    entry,
+                    phdrs: Vec::new(),
+                }
+            }
+
+            pub fn e_type(mut self, e_type: u16) -> Self {
+                self.e_type = e_type;
+                self
+            }
+
+            pub fn e_flags(mut self, e_flags: u32) -> Self {
+                self.e_flags = e_flags;
+                self
+            }
+
+            /// Appends a PT_LOAD segment whose bytes are placed sequentially after the PHDR table.
+            pub fn add_load(
+                mut self,
+                flags: u32,
+                vaddr: u64,
+                data: &[u8],
+                mem_size: u64,
+                align: u64,
+            ) -> Self {
+                self.phdrs.push(PhdrSpec {
+                    p_type: 1,
+                    flags,
+                    vaddr,
+                    data: Some(data.to_vec()),
+                    explicit_offset: 0,
+                    file_size: data.len() as u64,
+                    mem_size,
+                    align,
+                });
+                self
+            }
+
+            /// Appends a PT_LOAD segment referencing an explicit file offset (e.g. offset 0 to map ELF headers).
+            pub fn add_raw_load(
+                mut self,
+                flags: u32,
+                file_offset: u64,
+                vaddr: u64,
+                file_size: u64,
+                mem_size: u64,
+                align: u64,
+            ) -> Self {
+                self.phdrs.push(PhdrSpec {
+                    p_type: 1,
+                    flags,
+                    vaddr,
+                    data: None,
+                    explicit_offset: file_offset,
+                    file_size,
+                    mem_size,
+                    align,
+                });
+                self
+            }
+
+            /// Appends a non-PT_LOAD program header (e.g. PT_INTERP = 3).
+            pub fn add_phdr_type(mut self, p_type: u32) -> Self {
+                self.phdrs.push(PhdrSpec {
+                    p_type,
+                    flags: 0,
+                    vaddr: 0,
+                    data: None,
+                    explicit_offset: 0,
+                    file_size: 0,
+                    mem_size: 0,
+                    align: 0,
+                });
+                self
+            }
+
+            pub fn build(&self) -> Vec<u8> {
+                const EHSIZE: usize = 64;
+                const PHENTSIZE: usize = 56;
+
+                let ph_table_end = EHSIZE + self.phdrs.len() * PHENTSIZE;
+                // Place payloads at least past all raw-mapped header ranges
+                let mut payload_cursor = ph_table_end.max(
+                    self.phdrs
+                        .iter()
+                        .filter(|p| p.data.is_none())
+                        .map(|p| (p.explicit_offset + p.file_size) as usize)
+                        .max()
+                        .unwrap_or(0),
+                );
+                // Align payload start to 0x100 for readable offsets
+                payload_cursor = payload_cursor.next_multiple_of(0x100);
+
+                let mut offsets = Vec::with_capacity(self.phdrs.len());
+                for ph in &self.phdrs {
+                    if let Some(ref data) = ph.data {
+                        offsets.push(payload_cursor as u64);
+                        payload_cursor += data.len();
+                    } else {
+                        offsets.push(ph.explicit_offset);
+                    }
+                }
+
+                let mut elf = vec![0u8; payload_cursor];
+                elf[0..4].copy_from_slice(b"\x7fELF");
+                elf[4] = 2; // ELFCLASS64
+                elf[5] = 1; // ELFDATA2LSB
+                elf[6] = 1; // EV_CURRENT
+                elf[0x10..0x12].copy_from_slice(&self.e_type.to_le_bytes());
+                elf[0x12..0x14].copy_from_slice(&0xf3u16.to_le_bytes()); // EM_RISCV
+                elf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+                elf[0x18..0x20].copy_from_slice(&self.entry.to_le_bytes());
+                elf[0x20..0x28].copy_from_slice(&(EHSIZE as u64).to_le_bytes());
+                elf[0x30..0x34].copy_from_slice(&self.e_flags.to_le_bytes());
+                elf[0x34..0x36].copy_from_slice(&(EHSIZE as u16).to_le_bytes());
+                elf[0x36..0x38].copy_from_slice(&(PHENTSIZE as u16).to_le_bytes());
+                elf[0x38..0x3a].copy_from_slice(&(self.phdrs.len() as u16).to_le_bytes());
+
+                for (i, (ph, &off)) in self.phdrs.iter().zip(&offsets).enumerate() {
+                    let base = EHSIZE + i * PHENTSIZE;
+                    let entry = &mut elf[base..base + PHENTSIZE];
+                    entry[0..4].copy_from_slice(&ph.p_type.to_le_bytes());
+                    entry[4..8].copy_from_slice(&ph.flags.to_le_bytes());
+                    entry[8..16].copy_from_slice(&off.to_le_bytes());
+                    entry[16..24].copy_from_slice(&ph.vaddr.to_le_bytes());
+                    entry[24..32].copy_from_slice(&ph.vaddr.to_le_bytes());
+                    entry[32..40].copy_from_slice(&ph.file_size.to_le_bytes());
+                    entry[40..48].copy_from_slice(&ph.mem_size.to_le_bytes());
+                    entry[48..56].copy_from_slice(&ph.align.to_le_bytes());
+
+                    if let Some(ref data) = ph.data {
+                        let start = off as usize;
+                        elf[start..start + data.len()].copy_from_slice(data);
+                    }
+                }
+
+                elf
+            }
+        }
     }
 
-    fn read_bytes(dm: &DataMemory, addr: u64, len: usize) -> Vec<u8> {
-        (0..len as u64)
-            .map(|off| {
-                dm.read(addr + off, DataSize::Byte, SignExtend::Zero)
-                    .expect("valid byte read") as u8
-            })
-            .collect()
+    mod isa {
+        use super::helpers::*;
+        use super::*;
+
+        #[test]
+        fn creation_and_stack_init() {
+            assert_eq!(
+                Cpu::from_flat_binary(&[], 18).unwrap_err(),
+                CpuCreationError::RamMisalign
+            );
+
+            let cpu = Cpu::from_flat_binary(&[0x01, 0x00], 0x1000).unwrap();
+            assert_eq!(cpu.register_file.read(RegisterFile::STACK_PTR), 0x1000);
+            assert_eq!(cpu.pc, 0);
+        }
+
+        #[test]
+        fn illegal_compressed_returns_error() {
+            let mut cpu = Cpu::new(&[0x0000_0000], 0, 0, 0x1000).unwrap();
+            assert!(matches!(
+                cpu.step(),
+                Err(CpuStepError::IllegalInstruction { pc: 0, .. })
+            ));
+            assert_eq!(cpu.pc, 0);
+        }
+
+        #[test]
+        #[should_panic]
+        fn unsupported_32bit_instruction_panics() {
+            let mut cpu = Cpu::new(&[0x0000_7003], 0, 0, 0x1000).unwrap();
+            let _ = cpu.step();
+        }
+
+        #[test]
+        fn rv64i_alu_word_shifts_and_upper_immediates() {
+            let program = [
+                0xfff0_0093, // addi x1, x0, -1
+                0x0010_811b, // addiw x2, x1, 1 -> 0
+                0x8000_01b7, // lui x3, 0x80000 -> 0xffffffff_80000000
+                0xfff1_821b, // addiw x4, x3, -1 -> 0x00000000_7fffffff
+                0xff00_0293, // addi x5, x0, -16
+                0x0020_0313, // addi x6, x0, 2
+                0x0062_d3bb, // srlw x7, x5, x6 -> 0x3ffffffc
+                0x4062_d43b, // sraw x8, x5, x6 -> -4
+                0x0062_a4b3, // slt x9, x5, x6 -> 1
+                0x0062_b533, // sltu x10, x5, x6 -> 0
+                0x0000_1597, // auipc x11, 0x1 -> pc (40) + 0x1000 = 0x1028
+            ];
+            let mut cpu = Cpu::new(&program, 0, 0, 0x1000).unwrap();
+            cpu.run_test(program.len()).unwrap();
+
+            assert_eq!(cpu.register_file.read(2), 0);
+            assert_eq!(cpu.register_file.read(4), 0x7fff_ffff);
+            assert_eq!(cpu.register_file.read(7), 0x3fff_fffc);
+            assert_eq!(cpu.register_file.read(8), (-4i64).cast_unsigned());
+            assert_eq!(cpu.register_file.read(9), 1);
+            assert_eq!(cpu.register_file.read(10), 0);
+            assert_eq!(cpu.register_file.read(11), 0x1028);
+        }
+
+        #[test]
+        fn rv64m_mul_high_div_rem_edge_cases() {
+            // x1 = i64::MIN, x2 = -1, x3 = 0, x4 = i32::MIN (sign-extended), x5 = 0x8000_0003
+            let program = [
+                r_type(0x33, 10, 1, 1, 2, 1), // mulh   x10, i64::MIN, -1 -> 0 (high 64 of +2^63)
+                r_type(0x33, 11, 2, 2, 2, 1), // mulhsu x11, -1 (signed), u64::MAX (unsigned) -> -1
+                r_type(0x33, 12, 3, 2, 2, 1), // mulhu  x12, u64::MAX, u64::MAX -> u64::MAX - 1
+                r_type(0x33, 13, 4, 1, 3, 1), // div    x13, x1, 0 -> -1
+                r_type(0x33, 14, 4, 1, 2, 1), // div    x14, i64::MIN, -1 -> i64::MIN
+                r_type(0x33, 15, 5, 1, 3, 1), // divu   x15, x1, 0 -> u64::MAX
+                r_type(0x33, 16, 6, 1, 3, 1), // rem    x16, x1, 0 -> x1
+                r_type(0x33, 17, 6, 1, 2, 1), // rem    x17, i64::MIN, -1 -> 0
+                r_type(0x33, 18, 7, 1, 3, 1), // remu   x18, x1, 0 -> x1
+                r_type(0x3b, 19, 4, 4, 2, 1), // divw   x19, i32::MIN, -1 -> signext(i32::MIN)
+                r_type(0x3b, 20, 6, 4, 2, 1), // remw   x20, i32::MIN, -1 -> 0
+                r_type(0x3b, 21, 5, 5, 3, 1), // divuw  x21, x5, 0 -> u64::MAX
+                r_type(0x3b, 22, 7, 5, 3, 1), // remuw  x22, x5, 0 -> signext(0x8000_0003)
+            ];
+            let mut cpu = Cpu::new(&program, 0, 0, 0x1000).unwrap();
+            cpu.register_file.write(1, i64::MIN.cast_unsigned());
+            cpu.register_file.write(2, u64::MAX);
+            cpu.register_file.write(3, 0);
+            cpu.register_file.write(4, 0x1234_5678_8000_0000);
+            cpu.register_file.write(5, 0x1234_5678_8000_0003);
+
+            cpu.run_test(program.len()).unwrap();
+
+            assert_eq!(cpu.register_file.read(10), 0);
+            assert_eq!(cpu.register_file.read(11), u64::MAX);
+            assert_eq!(cpu.register_file.read(12), u64::MAX - 1);
+            assert_eq!(cpu.register_file.read(13), u64::MAX);
+            assert_eq!(cpu.register_file.read(14), i64::MIN.cast_unsigned());
+            assert_eq!(cpu.register_file.read(15), u64::MAX);
+            assert_eq!(cpu.register_file.read(16), i64::MIN.cast_unsigned());
+            assert_eq!(cpu.register_file.read(17), 0);
+            assert_eq!(cpu.register_file.read(18), i64::MIN.cast_unsigned());
+            assert_eq!(cpu.register_file.read(19), 0xffff_ffff_8000_0000);
+            assert_eq!(cpu.register_file.read(20), 0);
+            assert_eq!(cpu.register_file.read(21), u64::MAX);
+            assert_eq!(cpu.register_file.read(22), 0xffff_ffff_8000_0003);
+        }
+
+        #[test]
+        fn branches_jumps_and_ebreak() {
+            let program = [
+                i_type(0x13, 1, 0, 0, -1), // 0x00: addi x1, x0, -1
+                i_type(0x13, 2, 0, 0, 1),  // 0x04: addi x2, x0, 1
+                b_type(0b110, 1, 2, 12),   // 0x08: bltu x1, x2, +12 (not taken)
+                b_type(0b101, 1, 2, 12),   // 0x0c: bge  x1, x2, +12 (not taken: -1 < 1)
+                b_type(0b111, 1, 2, 8),    // 0x10: bgeu x1, x2, +8  (taken -> 0x18)
+                i_type(0x13, 3, 0, 0, 99), // 0x14: skipped
+                b_type(0b000, 1, 1, 8),    // 0x18: beq  x1, x1, +8  (taken -> 0x20)
+                i_type(0x13, 3, 0, 0, 99), // 0x1c: skipped
+                i_type(0x13, 4, 0, 0, 44), // 0x20: addi x4, x0, 0x2c
+                i_type(0x67, 4, 0, 4, 1),  // 0x24: jalr x4, 1(x4) (rd==rs1: target=0x2c, x4=0x28)
+                i_type(0x13, 3, 0, 0, 99), // 0x28: skipped
+                EBREAK,                    // 0x2c: breakpoint (advances pc -> 0x30)
+                i_type(0x13, 5, 0, 0, 7),  // 0x30: addi x5, x0, 7
+            ];
+            let mut cpu = Cpu::new(&program, 0, 0, 0x1000).unwrap();
+
+            assert_eq!(cpu.run(), Ok(ExecutionResult::Breakpoint));
+            assert_eq!(cpu.pc, 0x30);
+            assert_eq!(cpu.register_file.read(3), 0);
+            assert_eq!(cpu.register_file.read(4), 0x28);
+
+            // Stepping after breakpoint resumes cleanly
+            assert_eq!(cpu.step(), Ok(ExecutionResult::Continue));
+            assert_eq!(cpu.register_file.read(5), 7);
+        }
+
+        #[test]
+        fn loads_stores_unaligned_and_oob() {
+            let program = [
+                i_type(0x13, 1, 0, 0, 0x80), // addi x1, x0, 0x80
+                s_type(0x23, 0, 0, 1, 5),    // sb x1, 5(x0) (unaligned ok)
+                i_type(0x03, 2, 0, 0, 5),    // lb x2, 5(x0) -> -128
+                i_type(0x03, 3, 4, 0, 5),    // lbu x3, 5(x0) -> 128
+                s_type(0x23, 2, 0, 1, 5),    // sw x1, 5(x0) (unaligned word ok)
+                i_type(0x03, 4, 2, 0, 5),    // lw x4, 5(x0) -> 0x80
+                i_type(0x03, 5, 2, 0, 16),   // lw x5, 16(x0) -> OOB
+            ];
+            let mut cpu = Cpu::new(&program, 0, 0, 16).unwrap();
+            for _ in 0..6 {
+                cpu.step().unwrap();
+            }
+            assert_eq!(cpu.register_file.read(2), (-128i64).cast_unsigned());
+            assert_eq!(cpu.register_file.read(3), 0x80);
+            assert_eq!(cpu.register_file.read(4), 0x80);
+
+            assert_eq!(
+                cpu.step(),
+                Err(CpuStepError::DataMemory(AddrError::OutOfRange { addr: 16 }))
+            );
+        }
+
+        #[test]
+        fn amo_all_ops_word_sign_ext_and_reservation_invalidation() {
+            // Seed mem[0x100] (word) = 0x8000_0005 (-2147483643_i32), x1 = 0x100, x2 = 10
+            let program = [
+                amo_insn(0x10, 0b010, 10, 1, 2), // amomin.w  x10, x2, (x1) -> keeps 0x8000_0005 (signed min)
+                amo_insn(0x18, 0b010, 11, 1, 2), // amominu.w x11, x2, (x1) -> writes 10 (unsigned min)
+                amo_insn(0x14, 0b010, 12, 1, 3), // amomax.w  x12, x3 (-5), (x1) -> keeps 10
+                amo_insn(0x1c, 0b010, 13, 1, 3), // amomaxu.w x13, x3 (0xffff_fffb), (x1) -> writes -5
+                amo_insn(0x01, 0b010, 14, 1, 2), // amoswap.w x14, x2 (10), (x1) -> writes 10
+                amo_insn(0x04, 0b010, 15, 1, 2), // amoxor.w  x15, x2 (10), (x1) -> writes 0
+                amo_insn(0x08, 0b010, 16, 1, 2), // amoor.w   x16, x2 (10), (x1) -> writes 10
+                amo_insn(0x0c, 0b010, 17, 1, 4), // amoand.w  x17, x4 (6),  (x1) -> writes 2
+            ];
+            let mut cpu = Cpu::new(&program, 0, 0, 0x1000).unwrap();
+            cpu.data_memory
+                .write(0x100, 0x8000_0005, DataSize::Word)
+                .unwrap();
+            cpu.register_file.write(1, 0x100);
+            cpu.register_file.write(2, 10);
+            cpu.register_file.write(3, (-5i64).cast_unsigned());
+            cpu.register_file.write(4, 6);
+
+            cpu.run_test(program.len()).unwrap();
+
+            assert_eq!(cpu.register_file.read(10), 0xffff_ffff_8000_0005);
+            assert_eq!(cpu.register_file.read(11), 0xffff_ffff_8000_0005);
+            assert_eq!(cpu.register_file.read(12), 10);
+            assert_eq!(cpu.register_file.read(13), 10);
+            assert_eq!(cpu.register_file.read(14), (-5i64).cast_unsigned());
+            assert_eq!(cpu.register_file.read(15), 10);
+            assert_eq!(cpu.register_file.read(16), 0);
+            assert_eq!(cpu.register_file.read(17), 10);
+            assert_eq!(
+                cpu.data_memory
+                    .read(0x100, DataSize::Word, SignExtend::Zero)
+                    .unwrap(),
+                2
+            );
+
+            // Reservation invalidation: mismatched size, intervening store, and ecall
+            let res_prog = [
+                amo_insn(0x02, 0b011, 5, 1, 0), // 0x00: lr.d x5, (x1)
+                amo_insn(0x03, 0b010, 6, 1, 2), // 0x04: sc.w x6, x2, (x1) -> fails (width mismatch) & clears
+                amo_insn(0x03, 0b011, 7, 1, 2), // 0x08: sc.d x7, x2, (x1) -> fails (cleared by failed sc.w)
+                amo_insn(0x02, 0b011, 5, 1, 0), // 0x0c: lr.d x5, (x1)
+                s_type(0x23, 2, 1, 2, 8),       // 0x10: sw   x2, 8(x1) -> clears reservation
+                amo_insn(0x03, 0b011, 8, 1, 2), // 0x14: sc.d x8, x2, (x1) -> fails
+                amo_insn(0x02, 0b011, 5, 1, 0), // 0x18: lr.d x5, (x1)
+                ECALL,                          // 0x1c: SYS_set_tid_address -> clears reservation
+                amo_insn(0x03, 0b011, 9, 1, 2), // 0x20: sc.d x9, x2, (x1) -> fails
+            ];
+            let mut cpu = Cpu::new(&res_prog, 0, 0, 0x1000).unwrap();
+            cpu.register_file.write(1, 0x100);
+            cpu.register_file.write(2, 0x42);
+            cpu.register_file
+                .write(RegisterFile::A7, SYS_SET_TID_ADDRESS);
+
+            cpu.run_test(res_prog.len()).unwrap();
+            assert_eq!(cpu.register_file.read(6), 1);
+            assert_eq!(cpu.register_file.read(7), 1);
+            assert_eq!(cpu.register_file.read(8), 1);
+            assert_eq!(cpu.register_file.read(9), 1);
+        }
+
+        #[test]
+        fn sc_permission_and_oob_preserve_reservation() {
+            let program = [
+                amo_insn(0x02, 0b011, 15, 20, 0), // lr.d x15, (x20)
+                amo_insn(0x03, 0b011, 16, 20, 5), // sc.d x16, x5, (x20)
+            ];
+            let mut cpu = Cpu::new(&program, 0, 0, 0x1000).unwrap();
+            cpu.data_memory.set_test_regions(vec![
+                (0x2000, 0x1000, Permissions::READ | Permissions::WRITE),
+                // Gap at [0x3000, 0x4000)
+                (0x4000, 0x1000, Permissions::READ | Permissions::WRITE),
+            ]);
+            cpu.register_file.write(20, 0x2000);
+            cpu.register_file.write(5, 0x42);
+            cpu.register_file.write(16, 0xdead);
+
+            let expected_res = Some(ReservationSet {
+                addr: 0x2000,
+                size: DataSize::DoubleWord,
+            });
+
+            cpu.step().unwrap();
+            assert_eq!(cpu.reservation_set, expected_res);
+            cpu.data_memory.set_permissions(0x2000, Permissions::READ);
+
+            // Permission fault leaves pc, rd, and reservation untouched
+            assert_eq!(
+                cpu.step(),
+                Err(CpuStepError::DataMemory(AddrError::PermissionDenied {
+                    addr: 0x2000
+                }))
+            );
+            assert_eq!(cpu.pc, 4);
+            assert_eq!(cpu.register_file.read(16), 0xdead);
+            assert_eq!(cpu.reservation_set, expected_res);
+
+            // Misalignment takes precedence over permission
+            cpu.register_file.write(20, 0x2004);
+            assert_eq!(
+                cpu.step(),
+                Err(CpuStepError::DataMemory(AddrError::Misaligned {
+                    addr: 0x2004,
+                    proper_align: 8
+                }))
+            );
+            assert_eq!(cpu.reservation_set, expected_res);
+
+            // Restoring WRITE lets preserved reservation succeed
+            cpu.register_file.write(20, 0x2000);
+            cpu.data_memory
+                .set_permissions(0x2000, Permissions::READ | Permissions::WRITE);
+            assert_eq!(cpu.step(), Ok(ExecutionResult::Continue));
+            assert_eq!(cpu.register_file.read(16), 0);
+            assert_eq!(read_u64(&cpu.data_memory, 0x2000), 0x42);
+            assert_eq!(cpu.reservation_set, None);
+
+            // OOB fault also preserves reservation
+            cpu.pc = 0;
+            cpu.step().unwrap();
+            cpu.register_file.write(20, 0x3000);
+            cpu.register_file.write(16, 0xbeef);
+            assert_eq!(
+                cpu.step(),
+                Err(CpuStepError::DataMemory(AddrError::OutOfRange {
+                    addr: 0x3000
+                }))
+            );
+            assert_eq!(cpu.pc, 4);
+            assert_eq!(cpu.register_file.read(16), 0xbeef);
+            assert_eq!(cpu.reservation_set, expected_res);
+        }
     }
 
-    fn auxv_from_stack(dm: &DataMemory, sp: u64) -> Vec<(u64, u64)> {
-        let argc = read_u64(dm, sp);
-        assert_eq!(read_u64(dm, sp + 8 * (argc + 1)), 0, "missing argv NULL");
-        assert_eq!(read_u64(dm, sp + 8 * (argc + 2)), 0, "missing envp NULL");
-        read_auxv(dm, sp + 8 * (argc + 3))
+    mod fpu_and_csr {
+        use super::helpers::*;
+        use super::*;
+
+        #[test]
+        fn fpu_raw_transfer_vs_nan_unboxing_on_compute() {
+            // f2 holds an improperly NaN-boxed single (upper 32 bits = 0x1234_5678, low = -1.0f32)
+            let bad_box = 0x1234_5678_bf80_0000u64;
+            let program = [
+                s_type(0x27, 0b010, 1, 2, 0), // fsw      f2, 0(x1)    (raw low 32 bits)
+                r_type(0x53, 3, 0b000, 2, 0, 0x70), // fmv.x.w  x3, f2       (raw sign-extended)
+                r_type(0x53, 4, 0b001, 2, 0, 0x70), // fclass.s x4, f2       (unboxes -> qNaN = 1<<9)
+                r_type(0x53, 5, 0b000, 2, 2, 0x10), // fsgnj.s  f5, f2, f2   (unboxes -> canonical qNaN)
+            ];
+            let mut cpu = Cpu::new(&program, 0, 0, 0x1000).unwrap();
+            cpu.register_file.write(1, 0x100);
+            cpu.fpu.write_raw(2, bad_box);
+
+            cpu.run_test(program.len()).unwrap();
+
+            assert_eq!(
+                cpu.data_memory
+                    .read(0x100, DataSize::Word, SignExtend::Zero)
+                    .unwrap(),
+                0xbf80_0000
+            );
+            assert_eq!(cpu.register_file.read(3), 0xffff_ffff_bf80_0000);
+            assert_eq!(cpu.register_file.read(4), 1 << 9);
+            assert_eq!(cpu.fpu.read_raw(5), 0xffff_ffff_7fc0_0000);
+        }
+
+        #[test]
+        fn csr_fcsr_aliasing_bit_ops_and_atomicity() {
+            let program = [
+                csrrw(2, CSR_FCSR, 1),   // fcsr = x1 & 0xff = 0x6a (frm=3, fflags=0x0a), x2 = 0
+                csrrs(3, CSR_FRM, 0),    // x3 = 3
+                csrrs(4, CSR_FFLAGS, 0), // x4 = 0x0a
+                csrrwi(5, CSR_FRM, 0b11101), // frm = 5, fflags unchanged, x5 = 3
+                csrrwi(6, CSR_FFLAGS, 0x1f), // fflags = 0x1f, frm unchanged, x6 = 0x0a
+                csrrs(7, CSR_FCSR, 0),   // x7 = 0xbf
+                csrrw(8, CSR_FCSR, 8),   // atomic swap when rd == rs1 (x8: 0x42 <-> 0xbf)
+                csrrsi(9, CSR_FFLAGS, 0x05), // set bits in fflags (0x02 -> 0x07), x9 = 0x02
+                csrrci(10, CSR_FFLAGS, 0x03), // clear bits in fflags (0x07 -> 0x04), x10 = 0x07
+                csrrs(11, CSR_FCSR, 0),  // x11 = (2 << 5) | 0x04 = 0x44
+            ];
+            let mut cpu = Cpu::new(&program, 0, 0, 0x1000).unwrap();
+            cpu.register_file.write(1, 0xffff_ffff_ffff_ff6a);
+            cpu.register_file.write(8, 0x42);
+
+            cpu.run_test(program.len()).unwrap();
+
+            assert_eq!(cpu.register_file.read(2), 0x00);
+            assert_eq!(cpu.register_file.read(3), 0b011);
+            assert_eq!(cpu.register_file.read(4), 0x0a);
+            assert_eq!(cpu.register_file.read(5), 0b011);
+            assert_eq!(cpu.register_file.read(6), 0x0a);
+            assert_eq!(cpu.register_file.read(7), 0xbf);
+            assert_eq!(cpu.register_file.read(8), 0xbf);
+            assert_eq!(cpu.register_file.read(9), 0x02);
+            assert_eq!(cpu.register_file.read(10), 0x07);
+            assert_eq!(cpu.register_file.read(11), 0x44);
+        }
+
+        #[test]
+        fn csr_traps_preserve_state_and_reserved_frm_traps_on_dyn() {
+            // Invalid CSR must trap across all ops (including rd == x0 and rs1/uimm == 0)
+            for instr in [
+                csrrw(0, CSR_INVALID, 1),
+                csrrw(1, CSR_INVALID, 2),
+                csrrs(0, CSR_INVALID, 0),
+                csrrc(0, CSR_INVALID, 0),
+                csrrsi(0, CSR_INVALID, 0),
+                csrrci(0, CSR_INVALID, 0),
+            ] {
+                let mut cpu = Cpu::new(&[instr], 0, 0, 0x1000).unwrap();
+                cpu.register_file.write(1, 0xdead_beef);
+                assert!(matches!(
+                    cpu.step(),
+                    Err(CpuStepError::IllegalInstruction { pc: 0, .. })
+                ));
+                assert_eq!(cpu.register_file.read(1), 0xdead_beef);
+                assert_eq!(cpu.pc, 0);
+            }
+
+            // Reserved frm is legal to write via CSR, then traps when consumed by DYN FP op
+            let fadd_s_dyn = r_type(0x53, 0, 0b111, 1, 2, 0x00);
+            let mut cpu = Cpu::new(&[csrrwi(0, CSR_FRM, 0b101), fadd_s_dyn], 0, 0, 0x1000).unwrap();
+            cpu.fpu.write_raw(0, 0x1111_2222_3333_4444);
+            cpu.step().unwrap();
+            assert!(matches!(
+                cpu.step(),
+                Err(CpuStepError::IllegalInstruction { pc: 4, .. })
+            ));
+            assert_eq!(cpu.fpu.read_raw(0), 0x1111_2222_3333_4444);
+            assert_eq!(cpu.pc, 4);
+        }
     }
 
-    fn auxv_get(auxv: &[(u64, u64)], key: u64) -> u64 {
-        auxv.iter()
-            .find_map(|&(k, v)| (k == key).then_some(v))
-            .unwrap_or_else(|| panic!("missing auxv key {key}"))
-    }
+    mod elf_and_stack {
+        use super::helpers::*;
+        use super::*;
 
-    fn assert_auxv_well_formed(auxv: &[(u64, u64)]) {
-        use std::collections::HashSet;
+        #[test]
+        fn elf_rv64gc_all_extensions_end_to_end() {
+            let mut code = Vec::new();
+            let emit32 = |buf: &mut Vec<u8>, w: u32| buf.extend_from_slice(&w.to_le_bytes());
+            let emit16 = |buf: &mut Vec<u8>, h: u16| buf.extend_from_slice(&h.to_le_bytes());
 
-        assert_eq!(auxv.len(), 16, "expected 16 non-NULL auxv entries");
-        let unique_keys: HashSet<u64> = auxv.iter().map(|&(k, _)| k).collect();
-        assert_eq!(unique_keys.len(), auxv.len(), "duplicate auxv keys found");
-    }
+            // RV64I + RV64C (mixed 16/32-bit straddling 2-byte boundaries)
+            emit32(&mut code, 0x0000_2a37); // 0x1000: lui    x20, 2          -> 0x2000
+            emit16(&mut code, 0x42a9); // 0x1004: c.li   x5, 10
+            emit32(&mut code, 0xffd2_8313); // 0x1006: addi   x6, x5, -3        -> 7 (2-byte aligned)
+            emit16(&mut code, 0x929a); // 0x100a: c.add  x5, x6            -> 17
+            emit32(&mut code, 0x0022_9393); // 0x100c: slli   x7, x5, 2         -> 68
+            emit32(&mut code, 0x4053_043b); // 0x1010: subw   x8, x6, x5        -> -10
+            // RV64M
+            emit32(&mut code, 0x0262_84b3); // 0x1014: mul    x9, x5, x6        -> 119
+            emit32(&mut code, 0x0264_c5b3); // 0x1018: div    x11, x9, x6       -> 17
+            emit32(&mut code, 0x0263_e633); // 0x101c: rem    x12, x7, x6       -> 5
+            // RV64I + RV64A
+            emit32(&mut code, 0x009a_3023); // 0x1020: sd       x9, 0(x20)
+            emit32(&mut code, 0x000a_3683); // 0x1024: ld       x13, 0(x20)     -> 119
+            emit32(&mut code, 0x006a_372f); // 0x1028: amoadd.d x14, x6, (x20)  -> 119, mem=126
+            emit32(&mut code, 0x100a_37af); // 0x102c: lr.d     x15, (x20)      -> 126
+            emit32(&mut code, 0x185a_382f); // 0x1030: sc.d     x16, x5, (x20)  -> 0, mem=17
+            // RV64F + RV64D + Zicsr
+            emit32(&mut code, 0xd222_80d3); // 0x1034: fcvt.d.l f1, x5, rne     -> 17.0
+            emit32(&mut code, 0xd223_0153); // 0x1038: fcvt.d.l f2, x6, rne     -> 7.0
+            emit32(&mut code, 0x0a20_f1c3); // 0x103c: fmadd.d  f3, f1, f2, f1  -> 136.0
+            emit32(&mut code, 0x4011_8253); // 0x1040: fcvt.s.d f4, f3, rne     -> 136.0f32
+            emit32(&mut code, 0x1a20_82d3); // 0x1044: fdiv.d   f5, f1, f2, rne -> NX
+            emit32(&mut code, 0x0010_2973); // 0x1048: csrrs    x18, fflags, x0 -> 1
+            emit32(&mut code, 0x003a_3427); // 0x104c: fsd      f3, 8(x20)
+            emit32(&mut code, 0x008a_3307); // 0x1050: fld      f6, 8(x20)
+            emit32(&mut code, 0xc223_09d3); // 0x1054: fcvt.l.d x19, f6, rne    -> 136
+            emit32(&mut code, 0xc002_0ad3); // 0x1058: fcvt.w.s x21, f4, rne    -> 136
+            // Compressed branch + 2-byte-aligned JAL + Exit
+            emit16(&mut code, 0xe011); // 0x105c: c.bnez x8, +4 -> 0x1060
+            emit16(&mut code, 0x4981); // 0x105e: skipped
+            emit32(&mut code, 0x0060_00ef); // 0x1060: jal x1, +6 -> x1=0x1064, pc=0x1066
+            emit16(&mut code, 0x4a81); // 0x1064: skipped
+            emit32(&mut code, 0x05d0_0893); // 0x1066: addi a7, x0, 93
+            emit16(&mut code, 0x4501); // 0x106a: c.li a0, 0
+            emit32(&mut code, ECALL); // 0x106c: ecall
 
-    fn write_phdr_full(
-        buf: &mut [u8],
-        flags: u32,
-        offset: u64,
-        vaddr: u64,
-        file_size: u64,
-        mem_size: u64,
-    ) {
-        buf[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        buf[4..8].copy_from_slice(&flags.to_le_bytes());
-        buf[8..16].copy_from_slice(&offset.to_le_bytes());
-        buf[16..24].copy_from_slice(&vaddr.to_le_bytes());
-        buf[24..32].copy_from_slice(&vaddr.to_le_bytes());
-        buf[32..40].copy_from_slice(&file_size.to_le_bytes());
-        buf[40..48].copy_from_slice(&mem_size.to_le_bytes());
-        buf[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
-    }
+            let elf = ElfBuilder::new(0x1000)
+                .e_flags(0x5) // RVC | D-ABI
+                .add_load(5, 0x1000, &code, code.len() as u64, PAGE_SIZE)
+                .add_load(6, 0x2000, &[], 64, PAGE_SIZE)
+                .build();
 
-    /// Builds a 2-header RV64 ELF64 with:
-    /// - PHDR 0 (PF_R): starts at file offset 0 -> `hdr_vaddr`, sized by `(hdr_filesz, hdr_memsz)`
-    /// - PHDR 1 (PF_R | PF_X): starts at file offset 0x100 -> `text_vaddr`, holding `code`
-    /// Program headers sit at file bytes `0x40..0xB0` (2 * 56 = 112 bytes).
-    fn build_two_segment_elf64(
-        hdr_vaddr: u64,
-        hdr_filesz: u64,
-        hdr_memsz: u64,
-        text_vaddr: u64,
-        code: &[u8],
-    ) -> Vec<u8> {
-        const TEXT_OFFSET: usize = 0x100;
-        let mut elf = vec![0u8; TEXT_OFFSET + code.len()];
+            let mut cpu = Cpu::from_elf(&elf, 1 << 20).unwrap();
+            assert_eq!(cpu.run(), Ok(ExecutionResult::Exit(0)));
 
-        // ELF64 header
-        elf[0..4].copy_from_slice(b"\x7fELF");
-        elf[4] = 2; // ELFCLASS64
-        elf[5] = 1; // ELFDATA2LSB
-        elf[6] = 1; // EV_CURRENT
-        elf[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        elf[0x12..0x14].copy_from_slice(&0xf3u16.to_le_bytes()); // EM_RISCV
-        elf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-        elf[0x18..0x20].copy_from_slice(&text_vaddr.to_le_bytes()); // e_entry
-        elf[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-        elf[0x34..0x36].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
-        elf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-        elf[0x38..0x3a].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+            assert_eq!(cpu.register_file.read(1), 0x1064);
+            assert_eq!(cpu.register_file.read(5), 17);
+            assert_eq!(cpu.register_file.read(6), 7);
+            assert_eq!(cpu.register_file.read(7), 68);
+            assert_eq!(cpu.register_file.read(8), (-10i64).cast_unsigned());
+            assert_eq!(cpu.register_file.read(9), 119);
+            assert_eq!(cpu.register_file.read(11), 17);
+            assert_eq!(cpu.register_file.read(12), 5);
+            assert_eq!(cpu.register_file.read(13), 119);
+            assert_eq!(cpu.register_file.read(14), 119);
+            assert_eq!(cpu.register_file.read(15), 126);
+            assert_eq!(cpu.register_file.read(16), 0);
+            assert_eq!(cpu.register_file.read(18), 1);
+            assert_eq!(cpu.register_file.read(19), 136);
+            assert_eq!(cpu.register_file.read(21), 136);
+            assert_eq!(read_u64(&cpu.data_memory, 0x2000), 17);
+            assert_eq!(read_u64(&cpu.data_memory, 0x2008), 136.0f64.to_bits());
+        }
 
-        write_phdr_full(&mut elf[64..120], 4, 0, hdr_vaddr, hdr_filesz, hdr_memsz); // PF_R
-        write_phdr_full(
-            &mut elf[120..176],
-            5,
-            TEXT_OFFSET as u64,
-            text_vaddr,
-            code.len() as u64,
-            code.len() as u64,
-        ); // PF_R | PF_X
+        #[test]
+        fn elf_validation_rejects_malformed_headers_and_segments() {
+            let base = ElfBuilder::new(0x1000)
+                .add_load(5, 0x1000, &[0x01, 0x00], 2, PAGE_SIZE)
+                .build();
 
-        elf[TEXT_OFFSET..].copy_from_slice(code);
-        elf
-    }
+            let mutate = |edit: fn(&mut Vec<u8>)| {
+                let mut e = base.clone();
+                edit(&mut e);
+                Cpu::from_elf(&e, 0x4000).unwrap_err()
+            };
 
-    #[test]
-    fn auxv_phdr_mapped_headers_point_to_live_program_header_table() {
-        let elf = build_two_segment_elf64(0x1000, 0x100, 0x100, 0x2000, &[0x01, 0x00]);
-        let cpu = Cpu::from_elf(&elf, 0x4000).expect("valid mapped-header ELF");
+            assert_eq!(
+                Cpu::from_elf(b"short", 0x4000).unwrap_err(),
+                CpuCreationError::InvalidElf(InvalidElfError::Truncated)
+            );
+            assert_eq!(
+                mutate(|e| e[0] = 0),
+                CpuCreationError::InvalidElf(InvalidElfError::InvalidMagic)
+            );
+            assert_eq!(
+                mutate(|e| e[4] = 1),
+                CpuCreationError::InvalidElf(InvalidElfError::UnsupportedClass(1))
+            );
+            assert_eq!(
+                mutate(|e| e[5] = 2),
+                CpuCreationError::InvalidElf(InvalidElfError::UnsupportedEndianness(2))
+            );
+            assert_eq!(
+                mutate(|e| e[6] = 2),
+                CpuCreationError::InvalidElf(InvalidElfError::UnsupportedVersion)
+            );
+            assert_eq!(
+                mutate(|e| e[7] = 9),
+                CpuCreationError::InvalidElf(InvalidElfError::UnsupportedAbi(9))
+            );
+            assert_eq!(
+                mutate(|e| e[0x10..0x12].copy_from_slice(&1u16.to_le_bytes())),
+                CpuCreationError::InvalidElf(InvalidElfError::UnsupportedType(1))
+            );
+            assert_eq!(
+                mutate(|e| e[0x12..0x14].copy_from_slice(&0x3eu16.to_le_bytes())),
+                CpuCreationError::InvalidElf(InvalidElfError::UnsupportedArchitecture(0x3e))
+            );
+            assert_eq!(
+                mutate(|e| e[0x30..0x34].copy_from_slice(&0x0008u32.to_le_bytes())), // RVE
+                CpuCreationError::InvalidElf(InvalidElfError::UnsupportedFlags(0x0008))
+            );
+            assert_eq!(
+                mutate(|e| e[0x30..0x34].copy_from_slice(&0x0006u32.to_le_bytes())), // QUAD
+                CpuCreationError::InvalidElf(InvalidElfError::UnsupportedFlags(0x0006))
+            );
+            assert_eq!(
+                mutate(|e| e[0x36..0x38].copy_from_slice(&32u16.to_le_bytes())),
+                CpuCreationError::InvalidElf(InvalidElfError::InvalidProgramHeaderTable)
+            );
 
-        let sp = cpu.register_file.read(RegisterFile::STACK_PTR);
-        let auxv = auxv_from_stack(&cpu.data_memory, sp);
-        assert_auxv_well_formed(&auxv);
+            // PT_INTERP rejected
+            let interp = ElfBuilder::new(0x1000)
+                .add_phdr_type(3)
+                .add_load(5, 0x1000, &[0x01, 0x00], 2, PAGE_SIZE)
+                .build();
+            assert_eq!(
+                Cpu::from_elf(&interp, 0x4000).unwrap_err(),
+                CpuCreationError::InvalidElf(InvalidElfError::DynamicInterpreterUnsupported)
+            );
 
-        let phdr = auxv_get(&auxv, 3); // AT_PHDR
-        assert_eq!(phdr, 0x1040); // hdr_vaddr (0x1000) + e_phoff (0x40)
-        assert_eq!(auxv_get(&auxv, 4), 56); // AT_PHENT
-        assert_eq!(auxv_get(&auxv, 5), 2); // AT_PHNUM
-        assert_eq!(auxv_get(&auxv, 9), 0x2000); // AT_ENTRY
+            // No PF_X segment
+            let no_exec = ElfBuilder::new(0x1000)
+                .add_load(4, 0x1000, &[0x01, 0x00], 2, PAGE_SIZE)
+                .build();
+            assert_eq!(
+                Cpu::from_elf(&no_exec, 0x4000).unwrap_err(),
+                CpuCreationError::InvalidElf(InvalidElfError::NoExecutableSegment)
+            );
 
-        // Live guest memory at AT_PHDR must match the ELF's program header table byte-for-byte
-        assert_eq!(read_bytes(&cpu.data_memory, phdr, 112), &elf[0x40..0xB0]);
-    }
+            // filesz > memsz and non-power-of-two p_align
+            let bad_sz = ElfBuilder::new(0x1000)
+                .add_load(5, 0x1000, &[0x01, 0x00, 0x01, 0x00], 2, PAGE_SIZE)
+                .build();
+            assert_eq!(
+                Cpu::from_elf(&bad_sz, 0x4000).unwrap_err(),
+                CpuCreationError::InvalidElf(InvalidElfError::InvalidSegment)
+            );
+            let bad_align = ElfBuilder::new(0x1000)
+                .add_load(5, 0x1000, &[0x01, 0x00], 2, 3)
+                .build();
+            assert_eq!(
+                Cpu::from_elf(&bad_align, 0x4000).unwrap_err(),
+                CpuCreationError::InvalidElf(InvalidElfError::InvalidSegment)
+            );
 
-    #[test]
-    fn auxv_phdr_zeroed_when_unmapped_partial_or_bss_only() {
-        // 1. Headers not covered by any PT_LOAD (p_offset = 120)
-        let unmapped = build_test_elf64(0x1000, 0x1000, &[0x01, 0x00], 0x100);
-        // 2. Partial overlap: maps bytes 0..120 (only PHDR #0, truncates PHDR #1 at 120..176)
-        let partial = build_two_segment_elf64(0x1000, 120, 120, 0x2000, &[0x01, 0x00]);
-        // 3. Covered only by .bss: file_size stops at 64, mem_size extends to 0x100
-        let bss_only = build_two_segment_elf64(0x1000, 64, 0x100, 0x2000, &[0x01, 0x00]);
+            // Entry outside executable segment or odd
+            let bad_entry = ElfBuilder::new(0x1001)
+                .add_load(5, 0x1000, &[0x01, 0x00], 2, PAGE_SIZE)
+                .build();
+            assert_eq!(
+                Cpu::from_elf(&bad_entry, 0x4000).unwrap_err(),
+                CpuCreationError::InvalidElf(InvalidElfError::InvalidEntryPoint { pc: 0x1001 })
+            );
+        }
 
-        for (name, elf, expected_entry) in [
-            ("unmapped", unmapped, 0x1000),
-            ("partial", partial, 0x2000),
-            ("bss_only", bss_only, 0x2000),
-        ] {
-            let cpu = Cpu::from_elf(&elf, 0x4000).expect(name);
+        #[test]
+        fn elf_static_pie_applies_load_bias_and_requires_mapped_phdr() {
+            let code: Vec<u8> = [
+                i_type(0x13, RegisterFile::A0, 0, 0, 77),
+                i_type(0x13, RegisterFile::A7, 0, 0, SYS_EXIT as i32),
+                ECALL,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+
+            // Static-PIE (ET_DYN, no PT_INTERP) with mapped headers and 0x2000 alignment
+            let pie = ElfBuilder::new(0x1000)
+                .e_type(3)
+                .add_raw_load(4, 0, 0, 0x100, 0x100, 0x2000)
+                .add_load(5, 0x1000, &code, code.len() as u64, PAGE_SIZE)
+                .build();
+
+            let mut cpu = Cpu::from_elf(&pie, 0x8000).unwrap();
+            // load_bias = max_align = 0x2000 -> entry = 0x3000, AT_PHDR = 0x2040
+            assert_eq!(cpu.pc, 0x3000);
             let sp = cpu.register_file.read(RegisterFile::STACK_PTR);
             let auxv = auxv_from_stack(&cpu.data_memory, sp);
             assert_auxv_well_formed(&auxv);
+            assert_eq!(auxv_get(&auxv, 3), 0x2040); // AT_PHDR
+            assert_eq!(auxv_get(&auxv, 7), 0); // AT_BASE (no interpreter)
+            assert_eq!(auxv_get(&auxv, 9), 0x3000); // AT_ENTRY
+            assert_eq!(cpu.run(), Ok(ExecutionResult::Exit(77)));
 
-            assert_eq!(auxv_get(&auxv, 3), 0, "{name}: AT_PHDR");
-            assert_eq!(auxv_get(&auxv, 4), 0, "{name}: AT_PHENT");
-            assert_eq!(auxv_get(&auxv, 5), 0, "{name}: AT_PHNUM");
-            assert_eq!(auxv_get(&auxv, 9), expected_entry, "{name}: AT_ENTRY");
+            // ET_DYN without mapped program headers is rejected
+            let unmapped_pie = ElfBuilder::new(0x1000)
+                .e_type(3)
+                .add_load(5, 0x1000, &code, code.len() as u64, PAGE_SIZE)
+                .build();
+            assert_eq!(
+                Cpu::from_elf(&unmapped_pie, 0x8000).unwrap_err(),
+                CpuCreationError::InvalidElf(InvalidElfError::InvalidProgramHeaderTable)
+            );
         }
-    }
 
-    #[test]
-    fn auxv_random_places_16_nonzero_bytes_at_top_of_ram_without_overlap() {
-        let expected_random: Vec<u8> = (1u8..=16).collect();
+        #[test]
+        fn linux_stack_alignment_args_auxv_and_exact_oom() {
+            // Varied arg counts/lengths always preserve 16-byte sp alignment and NUL strings
+            let cases: &[&[&str]] = &[
+                &[],
+                &[""],
+                &["a"],
+                &["", "x", "yz", "wxyz"],
+                &["/bin/hello", "--flag", "42"],
+            ];
+            for args in cases {
+                let ram_size = 0x1000;
+                let dm = DataMemory::new(ram_size);
+                let sp = Cpu::linux_stack(&dm, ram_size, 0x1000, 0x100, None, args).unwrap();
+                assert_eq!(sp % 16, 0);
+                assert_eq!(read_u64(&dm, sp), args.len() as u64);
 
-        for args in [&["a", "hello"][..], &[][..]] {
-            let ram_size = 0x1000;
-            let dm = DataMemory::new(ram_size);
-            let sp =
-                Cpu::linux_stack(&dm, ram_size, 0x1000, 0x100, None, args).expect("stack fits");
-            let auxv = auxv_from_stack(&dm, sp);
-            assert_auxv_well_formed(&auxv);
+                let auxv = auxv_from_stack(&dm, sp);
+                assert_auxv_well_formed(&auxv);
+                assert_eq!(auxv_get(&auxv, 6), PAGE_SIZE);
+                assert_eq!(auxv_get(&auxv, 16), 0x112d);
+                assert_eq!(auxv_get(&auxv, 17), 100);
 
-            let random_ptr = auxv_get(&auxv, 25); // AT_RANDOM
-            assert_eq!(random_ptr, ram_size - 16);
-            assert_eq!(random_ptr % 16, 0);
+                let random_ptr = auxv_get(&auxv, 25);
+                assert_eq!(random_ptr, ram_size - 16);
+                assert_eq!(
+                    read_bytes(&dm, random_ptr, 16),
+                    (1u8..=16).collect::<Vec<_>>()
+                );
 
-            let random_bytes = read_bytes(&dm, random_ptr, 16);
-            assert_eq!(random_bytes, expected_random);
-            assert!(random_bytes.iter().all(|&b| b != 0));
+                let execfn = auxv_get(&auxv, 31);
+                if args.is_empty() {
+                    assert_eq!(execfn, 0);
+                } else {
+                    assert_eq!(execfn, read_u64(&dm, sp + 8));
+                    assert_eq!(read_cstr(&dm, execfn), args[0]);
+                }
 
-            // Every argv string + NUL must sit strictly below the random buffer
-            for (i, arg) in args.iter().enumerate() {
-                let arg_ptr = read_u64(&dm, sp + 8 * (i as u64 + 1));
-                assert!(arg_ptr + arg.len() as u64 + 1 <= random_ptr);
-                assert_eq!(read_cstr(&dm, arg_ptr), *arg);
+                for (i, expected) in args.iter().enumerate() {
+                    let ptr = read_u64(&dm, sp + 8 * (i as u64 + 1));
+                    assert!(ptr + expected.len() as u64 + 1 <= random_ptr);
+                    assert_eq!(read_cstr(&dm, ptr), *expected);
+                }
+            }
+
+            // Interior NUL rejected
+            let dm = DataMemory::new(0x1000);
+            assert_eq!(
+                Cpu::linux_stack(&dm, 0x1000, 0, 0, None, &["ok", "bad\0arg"]),
+                Err(CpuCreationError::InteriorNullArg)
+            );
+
+            // Exact OOM reports exact required RAM and preserves mapped PHDRs + .bss
+            let elf = ElfBuilder::new(0x2000)
+                .add_raw_load(4, 0, 0x1000, 0x100, 0x100, PAGE_SIZE)
+                .add_load(5, 0x2000, &[0x01, 0x00], 0x100, PAGE_SIZE)
+                .build();
+            let args = ["guest", "--verbose"];
+
+            let required = match Cpu::from_elf_with_args(&elf, 0x2200, &args) {
+                Err(CpuCreationError::OutOfRam {
+                    current: 0x2200,
+                    required,
+                }) => required,
+                other => panic!("expected OutOfRam, got {other:?}"),
+            };
+            assert_eq!(required % 16, 0);
+            assert!(matches!(
+                Cpu::from_elf_with_args(&elf, required - 16, &args),
+                Err(CpuCreationError::OutOfRam { required: r, .. }) if r == required
+            ));
+
+            let cpu = Cpu::from_elf_with_args(&elf, required, &args).unwrap();
+            let sp = cpu.register_file.read(RegisterFile::STACK_PTR);
+            assert_eq!(sp, 0x3000); // start_brk = align_up(0x2100, PAGE_SIZE)
+            assert_filled(&cpu.data_memory, 0x2002, 0xfe, 0x00); // .bss untouched
+            let auxv = auxv_from_stack(&cpu.data_memory, sp);
+            assert_eq!(auxv_get(&auxv, 3), 0x1040);
+            assert_eq!(read_bytes(&cpu.data_memory, 0x1040, 112), &elf[0x40..0xb0]);
+        }
+
+        #[test]
+        fn auxv_phdr_zeroed_when_unmapped_partial_or_bss_only() {
+            let unmapped = ElfBuilder::new(0x1000)
+                .add_load(5, 0x1000, &[0x01, 0x00], 2, PAGE_SIZE)
+                .build();
+            let partial = ElfBuilder::new(0x2000)
+                .add_raw_load(4, 0, 0x1000, 120, 120, PAGE_SIZE) // truncates 2nd PHDR
+                .add_load(5, 0x2000, &[0x01, 0x00], 2, PAGE_SIZE)
+                .build();
+            let bss_only = ElfBuilder::new(0x2000)
+                .add_raw_load(4, 0, 0x1000, 64, 0x100, PAGE_SIZE) // PHDRs in .bss
+                .add_load(5, 0x2000, &[0x01, 0x00], 2, PAGE_SIZE)
+                .build();
+
+            for (name, elf) in [
+                ("unmapped", unmapped),
+                ("partial", partial),
+                ("bss_only", bss_only),
+            ] {
+                let cpu = Cpu::from_elf(&elf, 0x4000).expect(name);
+                let sp = cpu.register_file.read(RegisterFile::STACK_PTR);
+                let auxv = auxv_from_stack(&cpu.data_memory, sp);
+                assert_auxv_well_formed(&auxv);
+                assert_eq!(auxv_get(&auxv, 3), 0, "{name}: AT_PHDR");
+                assert_eq!(auxv_get(&auxv, 4), 0, "{name}: AT_PHENT");
+                assert_eq!(auxv_get(&auxv, 5), 0, "{name}: AT_PHNUM");
             }
         }
     }
 
-    #[test]
-    fn auxv_execfn_tracks_argv0_and_empty_edge_cases() {
-        // 1. Multiple arguments -> AT_EXECFN matches argv[0]
-        let ram_size = 0x1000;
-        let dm = DataMemory::new(ram_size);
-        let sp = Cpu::linux_stack(
-            &dm,
-            ram_size,
-            0x1000,
-            0,
-            None,
-            &["/bin/hello", "--flag", "42"],
-        )
-        .unwrap();
-        let auxv = auxv_from_stack(&dm, sp);
-        let execfn = auxv_get(&auxv, 31); // AT_EXECFN
-        assert_eq!(execfn, read_u64(&dm, sp + 8));
-        assert_eq!(read_cstr(&dm, execfn), "/bin/hello");
+    mod syscalls {
+        use super::helpers::*;
+        use super::*;
 
-        // 2. Empty args -> AT_EXECFN is 0
-        let dm = DataMemory::new(ram_size);
-        let sp = Cpu::linux_stack(&dm, ram_size, 0x1000, 0, None, &[]).unwrap();
-        let auxv = auxv_from_stack(&dm, sp);
-        assert_eq!(auxv_get(&auxv, 31), 0);
+        #[test]
+        fn ecall_register_preservation_misc_and_unsupported() {
+            const SENTINEL: u64 = 0xdead_0000;
+            let mut cpu = make_ecall_cpu(0x4000);
+            for r in 1u8..32 {
+                cpu.register_file.write(r, SENTINEL + r as u64);
+            }
 
-        // 3. Empty first string -> AT_EXECFN is non-zero and points at a real NUL byte
-        let dm = DataMemory::new(ram_size);
-        let sp = Cpu::linux_stack(&dm, ram_size, 0x1000, 0, None, &["", "second"]).unwrap();
-        let auxv = auxv_from_stack(&dm, sp);
-        let execfn = auxv_get(&auxv, 31);
-        assert_ne!(execfn, 0);
-        assert_eq!(execfn, read_u64(&dm, sp + 8));
-        assert_eq!(read_cstr(&dm, execfn), "");
+            let args = [
+                999,
+                SENTINEL + RegisterFile::A1 as u64,
+                SENTINEL + RegisterFile::A2 as u64,
+                SENTINEL + RegisterFile::A3 as u64,
+                SENTINEL + RegisterFile::A4 as u64,
+                SENTINEL + RegisterFile::A5 as u64,
+            ];
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_CLOSE, args),
+                ErrNo::EBADF.to_syscall_ret()
+            );
+            assert_eq!(cpu.pc, ECALL_PC + 4);
+            for r in 1u8..32 {
+                if r != RegisterFile::A0 && r != RegisterFile::A7 {
+                    assert_eq!(cpu.register_file.read(r), SENTINEL + r as u64);
+                }
+            }
 
-        // 4. Cpu::from_elf default argv[0] ("program")
-        let elf = build_test_elf64(0x1000, 0x1000, &[0x01, 0x00], 2);
-        let cpu = Cpu::from_elf(&elf, 0x4000).unwrap();
-        let sp = cpu.register_file.read(RegisterFile::STACK_PTR);
-        let auxv = auxv_from_stack(&cpu.data_memory, sp);
-        assert_eq!(read_cstr(&cpu.data_memory, auxv_get(&auxv, 31)), "program");
-    }
+            // ioctl: open FD -> ENOTTY, bad FD -> EBADF
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_IOCTL, [1, 0x5401, 0, 0, 0, 0]),
+                ErrNo::ENOTTY.to_syscall_ret()
+            );
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_IOCTL, [99, 0x5401, 0, 0, 0, 0]),
+                ErrNo::EBADF.to_syscall_ret()
+            );
 
-    #[test]
-    fn mapped_header_elf_exact_oom_preserves_phdr_and_footprint_is_phdr_invariant() {
-        let elf = build_two_segment_elf64(0x1000, 0x100, 0x100, 0x2000, &[0x01, 0x00]);
-        let args = ["guest", "--verbose"];
+            // set_tid_address
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_SET_TID_ADDRESS, [0x2000, 0, 0, 0, 0, 0]),
+                THREAD_ID
+            );
 
-        // 0x2010 leaves 14 bytes above max_vaddr (0x2002), forcing OutOfRam
-        let required = match Cpu::from_elf_with_args(&elf, 0x2010, &args) {
-            Err(CpuCreationError::OutOfRam {
-                current: 0x2010,
-                required,
-            }) => required,
-            other => panic!("expected OutOfRam, got {:?}", other),
-        };
-        assert_eq!(required % 16, 0);
+            // exit_group & unsupported syscall (leaves pc unchanged)
+            cpu.pc = ECALL_PC;
+            cpu.register_file.write(RegisterFile::A0, 42);
+            cpu.register_file.write(RegisterFile::A7, SYS_EXIT_GROUP);
+            assert_eq!(cpu.step(), Ok(ExecutionResult::Exit(42)));
 
-        // One 16-byte step below `required` must still fail with the exact same `required`
-        assert!(matches!(
-            Cpu::from_elf_with_args(&elf, required - 16, &args),
-            Err(CpuCreationError::OutOfRam {
-                current,
-                required: r,
-            }) if current == required - 16 && r == required
-        ));
-
-        // Exact `required` succeeds and keeps the mapped program headers intact
-        let cpu =
-            Cpu::from_elf_with_args(&elf, required, &args).expect("exact required ram succeeds");
-        let sp = cpu.register_file.read(RegisterFile::STACK_PTR);
-        assert_eq!(sp, 0x3000); // min_sp = align_up_16(0x2002)
-        let auxv = auxv_from_stack(&cpu.data_memory, sp);
-        assert_auxv_well_formed(&auxv);
-        assert_eq!(auxv_get(&auxv, 3), 0x1040);
-        assert_eq!(read_bytes(&cpu.data_memory, 0x1040, 112), &elf[0x40..0xB0]);
-
-        // Stack footprint is identical whether phdr is Some or None
-        let dm_none = DataMemory::new(required);
-        let dm_some = DataMemory::new(required);
-        let sp_none = Cpu::linux_stack(&dm_none, required, 0x2000, 0x2002, None, &args).unwrap();
-        let sp_some = Cpu::linux_stack(
-            &dm_some,
-            required,
-            0x2000,
-            0x2002,
-            Some(ProgramHeaderInfo {
-                vaddr: 0x1040,
-                entry_size: 56,
-                count: 2,
-            }),
-            &args,
-        )
-        .unwrap();
-        assert_eq!(sp_none, sp_some);
-    }
-}
-
-#[cfg(test)]
-mod syscall_tests {
-    use super::*;
-    use crate::data_memory::{DataMemory, DataSize};
-    use crate::register_file::RegisterFile;
-    use tempfile::tempdir;
-
-    const ECALL_INSN: u32 = 0x0000_0073;
-    const ECALL_PC: u64 = 0x1000;
-
-    const SYS_OPENAT: u64 = 56;
-    const SYS_CLOSE: u64 = 57;
-    const SYS_LSEEK: u64 = 62;
-    const SYS_READ: u64 = 63;
-    const SYS_WRITE: u64 = 64;
-    const SYS_READV: u64 = 65;
-    const SYS_WRITEV: u64 = 66;
-    const SYS_EXIT_GROUP: u64 = 94;
-
-    const AT_FDCWD: u64 = (-100i64).cast_unsigned();
-    const UIO_MAXIOV: u64 = 1024;
-
-    const O_RDWR: u64 = 2;
-    const O_RDONLY: u64 = 0;
-    const O_CREAT: u64 = 0o100;
-    const O_TRUNC: u64 = 0o1000;
-
-    const ARG_REGS: [u8; 6] = [
-        RegisterFile::A0,
-        RegisterFile::A1,
-        RegisterFile::A2,
-        RegisterFile::A3,
-        RegisterFile::A4,
-        RegisterFile::A5,
-    ];
-
-    fn make_ecall_cpu(ram_size: u64) -> Cpu {
-        Cpu::new(&[ECALL_INSN], ECALL_PC, ECALL_PC, ram_size).unwrap()
-    }
-
-    /// Reset `pc` to the single `ecall` in `instruction_memory`, load a0..a5 and a7,
-    /// step once, and return raw `a0`.
-    fn run_ecall(cpu: &mut Cpu, num: u64, args: [u64; 6]) -> u64 {
-        cpu.pc = ECALL_PC;
-
-        for (reg, val) in ARG_REGS.into_iter().zip(args) {
-            cpu.register_file.write(reg, val);
-        }
-        cpu.register_file.write(RegisterFile::A7, num);
-
-        cpu.step().unwrap();
-        cpu.register_file.read(RegisterFile::A0)
-    }
-
-    fn write_cstr(mem: &DataMemory, addr: u64, s: &str) {
-        mem.write_bytes(addr, s.as_bytes()).unwrap();
-        mem.write(addr + s.len() as u64, 0, DataSize::Byte).unwrap();
-    }
-
-    #[test]
-    fn ecall_preserves_all_registers_except_a0_and_pc() {
-        const SENTINEL: u64 = 0xDEAD_0000;
-        let mut cpu = make_ecall_cpu(64 * 1024);
-
-        for r in 1u8..32 {
-            cpu.register_file.write(r, SENTINEL + r as u64);
+            cpu.pc = ECALL_PC;
+            cpu.register_file.write(RegisterFile::A7, 9999);
+            assert_eq!(cpu.step(), Err(CpuStepError::UnsupportedSyscall(9999)));
+            assert_eq!(cpu.pc, ECALL_PC);
         }
 
-        let args = [
-            999,
-            cpu.register_file.read(RegisterFile::A1),
-            cpu.register_file.read(RegisterFile::A2),
-            cpu.register_file.read(RegisterFile::A3),
-            cpu.register_file.read(RegisterFile::A4),
-            cpu.register_file.read(RegisterFile::A5),
-        ];
+        #[test]
+        fn openat_dirfd_flags_read_write_lseek_and_efault() {
+            let dir = tempdir().unwrap();
+            let sub = dir.path().join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            let ram_size = 0x1_0000;
+            let mut cpu = make_ecall_cpu(ram_size);
 
-        let ret = run_ecall(&mut cpu, SYS_CLOSE, args);
-        assert_eq!(ret, ErrNo::EBADF.to_syscall_ret());
-        assert_eq!(cpu.pc, ECALL_PC + 4);
-        assert_eq!(cpu.register_file.read(RegisterFile::ZERO), 0);
-        assert_eq!(cpu.register_file.read(RegisterFile::A7), SYS_CLOSE);
+            let (dir_p, rel_p, abs_p, wr_buf, rd_buf) = (0x2000, 0x2400, 0x2800, 0x2c00, 0x3000);
+            let abs_file = dir.path().join("ro_created.txt");
+            write_cstr(&cpu.data_memory, dir_p, sub.to_str().unwrap());
+            write_cstr(&cpu.data_memory, rel_p, "nested.txt");
+            write_cstr(&cpu.data_memory, abs_p, abs_file.to_str().unwrap());
+            cpu.data_memory.write_bytes(wr_buf, b"hello rv64").unwrap();
 
-        for r in 1u8..32 {
-            if r == RegisterFile::A0 || r == RegisterFile::A7 {
-                continue;
+            // Open directory FD with O_DIRECTORY, create child via dir_fd
+            let dir_fd = run_ecall(
+                &mut cpu,
+                SYS_OPENAT,
+                [AT_FDCWD, dir_p, O_RDONLY | O_DIRECTORY, 0, 0, 0],
+            );
+            assert_eq!(dir_fd, 3);
+            let fd = run_ecall(
+                &mut cpu,
+                SYS_OPENAT,
+                [dir_fd, rel_p, O_RDWR | O_CREAT | O_TRUNC, 0o644, 0, 0],
+            );
+            assert_eq!(fd, 4);
+
+            // write, lseek (SET/CUR/END + invalid whence), read
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_WRITE, [fd, wr_buf, 10, 0, 0, 0]),
+                10
+            );
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_LSEEK,
+                    [fd, (-4i64).cast_unsigned(), 2, 0, 0, 0]
+                ),
+                6
+            );
+            assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 99, 0, 0, 0]),
+                ErrNo::EINVAL.to_syscall_ret()
+            );
+            assert_eq!(run_ecall(&mut cpu, SYS_READ, [fd, rd_buf, 10, 0, 0, 0]), 10);
+            assert_eq!(read_bytes(&cpu.data_memory, rd_buf, 10), b"hello rv64");
+
+            // O_RDONLY | O_CREAT works on missing file and re-opening existing file; O_EXCL fails
+            let ro_fd = run_ecall(
+                &mut cpu,
+                SYS_OPENAT,
+                [999, abs_p, O_RDONLY | O_CREAT, 0o644, 0, 0], // abs path ignores invalid dir_fd
+            );
+            assert_eq!(ro_fd, 5);
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_OPENAT,
+                    [AT_FDCWD, abs_p, O_RDONLY | O_CREAT | O_EXCL, 0o644, 0, 0]
+                ),
+                ErrNo::EEXIST.to_syscall_ret()
+            );
+            // O_DIRECTORY on regular file -> ENOTDIR; using regular file as dir_fd -> ENOTDIR
+            assert_eq!(
+                run_ecall(
+                    &mut cpu,
+                    SYS_OPENAT,
+                    [AT_FDCWD, abs_p, O_RDONLY | O_DIRECTORY, 0, 0, 0]
+                ),
+                ErrNo::ENOTDIR.to_syscall_ret()
+            );
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_OPENAT, [ro_fd, rel_p, O_RDONLY, 0, 0, 0]),
+                ErrNo::ENOTDIR.to_syscall_ret()
+            );
+
+            // EFAULT on OOB pointer & unterminated C-string at end of RAM
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_READ, [fd, 0xffff_ffff, 4, 0, 0, 0]),
+                ErrNo::EFAULT.to_syscall_ret()
+            );
+            cpu.data_memory
+                .write_bytes(ram_size - 8, &[b'a'; 8])
+                .unwrap();
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_OPENAT, [AT_FDCWD, ram_size - 8, 0, 0, 0, 0]),
+                ErrNo::EFAULT.to_syscall_ret()
+            );
+
+            // ENAMETOOLONG when path >= MAX_FILENAME_LEN
+            cpu.data_memory
+                .write_bytes(0x4000, &[b'x'; MAX_FILENAME_LEN])
+                .unwrap();
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_OPENAT, [AT_FDCWD, 0x4000, O_RDONLY, 0, 0, 0]),
+                ErrNo::ENAMETOOLONG.to_syscall_ret()
+            );
+
+            // Invalid dir_fd -> EBADF
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_OPENAT, [999, rel_p, O_RDONLY, 0, 0, 0]),
+                ErrNo::EBADF.to_syscall_ret()
+            );
+
+            for open_fd in [ro_fd, fd, dir_fd] {
+                assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [open_fd, 0, 0, 0, 0, 0]), 0);
             }
             assert_eq!(
-                cpu.register_file.read(r),
-                SENTINEL + r as u64,
-                "register x{r} was clobbered by ecall"
+                run_ecall(&mut cpu, SYS_OPENAT, [dir_fd, rel_p, O_RDONLY, 0, 0, 0]),
+                ErrNo::EBADF.to_syscall_ret()
             );
         }
-    }
 
-    #[test]
-    fn ecall_openat_write_lseek_read_roundtrip_and_efault() {
-        let dir = tempdir().unwrap();
-        let file_path = dir.path().join("guest.txt");
-        let ram_size = 64 * 1024;
-        let mut cpu = make_ecall_cpu(ram_size);
+        #[test]
+        fn readv_writev_boundaries_truncation_and_permissions() {
+            let dir = tempdir().unwrap();
+            let file_path = dir.path().join("iov.bin");
+            let mut cpu = make_ecall_cpu(128 * 1024);
 
-        let path_addr = 0x2000;
-        let wr_addr = 0x2400;
-        let rd_addr = 0x2800;
-        write_cstr(&cpu.data_memory, path_addr, file_path.to_str().unwrap());
-
-        let payload = b"riscv64 ecall works";
-        cpu.data_memory.write_bytes(wr_addr, payload).unwrap();
-
-        let fd = run_ecall(
-            &mut cpu,
-            SYS_OPENAT,
-            [AT_FDCWD, path_addr, O_RDWR | O_CREAT | O_TRUNC, 0o644, 0, 0],
-        );
-        assert_eq!(fd, 3);
-
-        assert_eq!(
-            run_ecall(
-                &mut cpu,
-                SYS_WRITE,
-                [fd, wr_addr, payload.len() as u64, 0, 0, 0]
-            ),
-            payload.len() as u64
-        );
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(
-            run_ecall(
-                &mut cpu,
-                SYS_READ,
-                [fd, rd_addr, payload.len() as u64, 0, 0, 0]
-            ),
-            payload.len() as u64
-        );
-
-        let mut got = vec![0u8; payload.len()];
-        cpu.data_memory.read_into(rd_addr, &mut got).unwrap();
-        assert_eq!(got, payload);
-
-        // Out-of-bounds pointers -> EFAULT
-        let oob = 0xFFFF_FFFF;
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_READ, [fd, oob, 16, 0, 0, 0]),
-            ErrNo::EFAULT.to_syscall_ret()
-        );
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_OPENAT, [AT_FDCWD, oob, 0, 0, 0, 0]),
-            ErrNo::EFAULT.to_syscall_ret()
-        );
-
-        // Unterminated C-string running off the end of RAM -> EFAULT
-        let tail = ram_size - 16;
-        cpu.data_memory.write_bytes(tail, &[b'a'; 16]).unwrap();
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_OPENAT, [AT_FDCWD, tail, 0, 0, 0, 0]),
-            ErrNo::EFAULT.to_syscall_ret()
-        );
-
-        assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [fd, 0, 0, 0, 0, 0]), 0);
-    }
-
-    #[test]
-    fn ecall_writev_readv_iovcnt_boundaries_and_overflow() {
-        let dir = tempdir().unwrap();
-        let file_path = dir.path().join("iov_bounds.bin");
-        let mut cpu = make_ecall_cpu(128 * 1024);
-
-        let path_addr = 0x2000;
-        let data_addr = 0x3000;
-        let rd_addr = 0x3400;
-        let iov_addr = 0x4000;
-
-        write_cstr(&cpu.data_memory, path_addr, file_path.to_str().unwrap());
-        cpu.data_memory
-            .write(data_addr, b'A' as u64, DataSize::Byte)
-            .unwrap();
-
-        let fd = run_ecall(
-            &mut cpu,
-            SYS_OPENAT,
-            [AT_FDCWD, path_addr, O_RDWR | O_CREAT | O_TRUNC, 0o644, 0, 0],
-        );
-        assert_eq!(fd, 3);
-
-        // 1024 valid 1-byte iovecs (16 bytes each = 16 KiB)
-        for i in 0..UIO_MAXIOV {
-            let entry = iov_addr + i * 16;
+            let (path_addr, data_addr, rd_addr, iov_addr) = (0x2000, 0x3000, 0x3400, 0x4000);
+            write_cstr(&cpu.data_memory, path_addr, file_path.to_str().unwrap());
             cpu.data_memory
-                .write(entry, data_addr, DataSize::DoubleWord)
+                .write(data_addr, b'A' as u64, DataSize::Byte)
                 .unwrap();
-            cpu.data_memory
-                .write(entry + 8, 1, DataSize::DoubleWord)
-                .unwrap();
-        }
 
-        // iovcnt == 0 -> 0 bytes
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, 0, 0, 0, 0]),
-            0
-        );
-
-        // iovcnt == UIO_MAXIOV (1024, inclusive) -> succeeds with 1024 bytes
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, UIO_MAXIOV, 0, 0, 0]),
-            1024
-        );
-
-        // Seek back and verify scatter read via readv into two buffers
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 0, 0, 0, 0]), 0);
-        cpu.data_memory
-            .write(iov_addr, rd_addr, DataSize::DoubleWord)
-            .unwrap();
-        cpu.data_memory
-            .write(iov_addr + 8, 4, DataSize::DoubleWord)
-            .unwrap();
-        cpu.data_memory
-            .write(iov_addr + 16, rd_addr + 8, DataSize::DoubleWord)
-            .unwrap();
-        cpu.data_memory
-            .write(iov_addr + 24, 4, DataSize::DoubleWord)
-            .unwrap();
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_READV, [fd, iov_addr, 2, 0, 0, 0]),
-            8
-        );
-
-        let mut chunk = [0u8; 4];
-        cpu.data_memory.read_into(rd_addr, &mut chunk).unwrap();
-        assert_eq!(&chunk, b"AAAA");
-        cpu.data_memory.read_into(rd_addr + 8, &mut chunk).unwrap();
-        assert_eq!(&chunk, b"AAAA");
-
-        // iovcnt == 1025, 64-bit -1, and 32-bit zero-extended -1 -> EINVAL
-        assert_eq!(
-            run_ecall(
-                &mut cpu,
-                SYS_WRITEV,
-                [fd, iov_addr, UIO_MAXIOV + 1, 0, 0, 0]
-            ),
-            ErrNo::EINVAL.to_syscall_ret()
-        );
-        assert_eq!(
-            run_ecall(
-                &mut cpu,
-                SYS_WRITEV,
-                [fd, iov_addr, (-1i64).cast_unsigned(), 0, 0, 0]
-            ),
-            ErrNo::EINVAL.to_syscall_ret()
-        );
-        assert_eq!(
-            run_ecall(
-                &mut cpu,
-                SYS_WRITEV,
-                [fd, iov_addr, u32::MAX as u64, 0, 0, 0]
-            ),
-            ErrNo::EINVAL.to_syscall_ret()
-        );
-
-        // Sum of iov_len overflowing isize::MAX -> EINVAL
-        cpu.data_memory
-            .write(iov_addr, data_addr, DataSize::DoubleWord)
-            .unwrap();
-        cpu.data_memory
-            .write(iov_addr + 8, i64::MAX.cast_unsigned(), DataSize::DoubleWord)
-            .unwrap();
-        cpu.data_memory
-            .write(iov_addr + 16, data_addr, DataSize::DoubleWord)
-            .unwrap();
-        cpu.data_memory
-            .write(iov_addr + 24, 1, DataSize::DoubleWord)
-            .unwrap();
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, 2, 0, 0, 0]),
-            ErrNo::EINVAL.to_syscall_ret()
-        );
-    }
-
-    #[test]
-    fn ecall_exit_group_returns_status() {
-        let mut cpu = make_ecall_cpu(64 * 1024);
-        cpu.register_file.write(RegisterFile::A0, 42);
-        cpu.register_file.write(RegisterFile::A7, SYS_EXIT_GROUP);
-
-        let outcome = cpu.step();
-
-        assert_eq!(outcome, Ok(ExecutionResult::Exit(42)));
-    }
-
-    #[test]
-    fn ecall_openat_dir_fd_relative_and_absolute() {
-        let dir = tempdir().unwrap();
-        let sub_dir = dir.path().join("sub");
-        std::fs::create_dir(&sub_dir).unwrap();
-
-        let mut cpu = make_ecall_cpu(64 * 1024);
-
-        let dir_path_addr = 0x2000;
-        let rel_path_addr = 0x2400;
-        let abs_path_addr = 0x2800;
-        let payload_addr = 0x2c00;
-
-        write_cstr(&cpu.data_memory, dir_path_addr, sub_dir.to_str().unwrap());
-        write_cstr(&cpu.data_memory, rel_path_addr, "nested.txt");
-
-        let abs_file = dir.path().join("abs.txt");
-        write_cstr(&cpu.data_memory, abs_path_addr, abs_file.to_str().unwrap());
-
-        let payload = b"opened via dir_fd";
-        cpu.data_memory.write_bytes(payload_addr, payload).unwrap();
-
-        // Open directory FD (slot 3)
-        let dir_fd = run_ecall(
-            &mut cpu,
-            SYS_OPENAT,
-            [AT_FDCWD, dir_path_addr, O_RDONLY, 0, 0, 0],
-        );
-        assert_eq!(dir_fd, 3);
-
-        // Relative path resolved against dir_fd creates sub/nested.txt
-        let rel_fd = run_ecall(
-            &mut cpu,
-            SYS_OPENAT,
-            [
-                dir_fd,
-                rel_path_addr,
-                O_RDWR | O_CREAT | O_TRUNC,
-                0o644,
-                0,
-                0,
-            ],
-        );
-        assert_eq!(rel_fd, 4);
-        assert_eq!(
-            run_ecall(
-                &mut cpu,
-                SYS_WRITE,
-                [rel_fd, payload_addr, payload.len() as u64, 0, 0, 0]
-            ),
-            payload.len() as u64
-        );
-        assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [rel_fd, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(std::fs::read(sub_dir.join("nested.txt")).unwrap(), payload);
-
-        // Absolute path must ignore dir_fd completely — even an invalid FD (999)
-        let abs_fd = run_ecall(
-            &mut cpu,
-            SYS_OPENAT,
-            [999, abs_path_addr, O_RDWR | O_CREAT | O_TRUNC, 0o644, 0, 0],
-        );
-        assert_eq!(abs_fd, 4);
-        assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [abs_fd, 0, 0, 0, 0, 0]), 0);
-        assert!(abs_file.exists());
-
-        assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [dir_fd, 0, 0, 0, 0, 0]), 0);
-    }
-
-    #[test]
-    fn ecall_openat_dir_fd_errors() {
-        let dir = tempdir().unwrap();
-        let regular_file = dir.path().join("regular.txt");
-        std::fs::write(&regular_file, b"not a dir").unwrap();
-
-        let sub_dir = dir.path().join("closed_dir");
-        std::fs::create_dir(&sub_dir).unwrap();
-
-        let mut cpu = make_ecall_cpu(64 * 1024);
-
-        let reg_path_addr = 0x2000;
-        let dir_path_addr = 0x2400;
-        let rel_path_addr = 0x2800;
-
-        write_cstr(
-            &cpu.data_memory,
-            reg_path_addr,
-            regular_file.to_str().unwrap(),
-        );
-        write_cstr(&cpu.data_memory, dir_path_addr, sub_dir.to_str().unwrap());
-        write_cstr(&cpu.data_memory, rel_path_addr, "child.txt");
-
-        // Unopened dir_fd with relative path -> EBADF
-        assert_eq!(
-            run_ecall(
+            let fd = run_ecall(
                 &mut cpu,
                 SYS_OPENAT,
-                [999, rel_path_addr, O_RDONLY, 0, 0, 0]
-            ),
-            ErrNo::EBADF.to_syscall_ret()
-        );
+                [AT_FDCWD, path_addr, O_RDWR | O_CREAT | O_TRUNC, 0o644, 0, 0],
+            );
 
-        // Negative dir_fd other than AT_FDCWD (-100) -> EBADF
-        assert_eq!(
-            run_ecall(
-                &mut cpu,
-                SYS_OPENAT,
-                [(-1i64).cast_unsigned(), rel_path_addr, O_RDONLY, 0, 0, 0]
-            ),
-            ErrNo::EBADF.to_syscall_ret()
-        );
+            // 1024 valid 1-byte iovecs
+            let max_vecs: Vec<(u64, u64)> = (0..UIO_MAXIOV).map(|_| (data_addr, 1)).collect();
+            write_iovecs(&cpu.data_memory, iov_addr, &max_vecs);
 
-        // Closed dir_fd -> EBADF
-        let closed_fd = run_ecall(
-            &mut cpu,
-            SYS_OPENAT,
-            [AT_FDCWD, dir_path_addr, O_RDONLY, 0, 0, 0],
-        );
-        assert_eq!(closed_fd, 3);
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_CLOSE, [closed_fd, 0, 0, 0, 0, 0]),
-            0
-        );
-        assert_eq!(
-            run_ecall(
-                &mut cpu,
-                SYS_OPENAT,
-                [closed_fd, rel_path_addr, O_RDONLY, 0, 0, 0]
-            ),
-            ErrNo::EBADF.to_syscall_ret()
-        );
-
-        // Regular file FD used as dir_fd with relative path -> ENOTDIR
-        let reg_fd = run_ecall(
-            &mut cpu,
-            SYS_OPENAT,
-            [AT_FDCWD, reg_path_addr, O_RDONLY, 0, 0, 0],
-        );
-        assert_eq!(reg_fd, 3);
-        assert_eq!(
-            run_ecall(
-                &mut cpu,
-                SYS_OPENAT,
-                [reg_fd, rel_path_addr, O_RDONLY, 0, 0, 0]
-            ),
-            ErrNo::ENOTDIR.to_syscall_ret()
-        );
-        assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [reg_fd, 0, 0, 0, 0, 0]), 0);
-    }
-
-    const SYS_BRK: u64 = 214;
-
-    /// Builds a minimal RV64 ET_EXEC ELF with a single `ecall` at `ECALL_PC` (`0x1000`).
-    fn make_elf_ecall_cpu(ram_size: u64, mem_size: u64) -> Cpu {
-        let code = ECALL_INSN.to_le_bytes();
-        let p_offset = 120u64; // 64-byte header + 56-byte program header
-        let mut elf = vec![0u8; p_offset as usize + code.len()];
-
-        elf[0..4].copy_from_slice(b"\x7fELF");
-        elf[4] = 2; // ELFCLASS64
-        elf[5] = 1; // ELFDATA2LSB
-        elf[6] = 1; // EV_CURRENT
-        elf[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        elf[0x12..0x14].copy_from_slice(&0xf3u16.to_le_bytes()); // EM_RISCV
-        elf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-        elf[0x18..0x20].copy_from_slice(&ECALL_PC.to_le_bytes()); // e_entry
-        elf[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-        elf[0x34..0x36].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
-        elf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-        elf[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
-
-        let ph = &mut elf[64..120];
-        ph[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        ph[0x04..0x08].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
-        ph[0x08..0x10].copy_from_slice(&p_offset.to_le_bytes());
-        ph[0x10..0x18].copy_from_slice(&ECALL_PC.to_le_bytes());
-        ph[0x18..0x20].copy_from_slice(&ECALL_PC.to_le_bytes());
-        ph[0x20..0x28].copy_from_slice(&(code.len() as u64).to_le_bytes());
-        ph[0x28..0x30].copy_from_slice(&mem_size.to_le_bytes());
-        ph[0x30..0x38].copy_from_slice(&PAGE_SIZE.to_le_bytes());
-
-        elf[p_offset as usize..].copy_from_slice(&code);
-        Cpu::from_elf(&elf, ram_size).unwrap()
-    }
-
-    fn assert_filled(dm: &DataMemory, addr: u64, len: usize, expected: u8) {
-        let mut buf = vec![0u8; len];
-        dm.read_into(addr, &mut buf).unwrap();
-        assert!(
-            buf.iter().all(|&b| b == expected),
-            "expected 0x{expected:02x} across 0x{addr:x}..0x{:x}",
-            addr + len as u64
-        );
-    }
-
-    #[test]
-    fn brk_flat_binary_returns_enosys() {
-        let mut cpu = make_ecall_cpu(64 * 1024);
-
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_BRK, [0, 0, 0, 0, 0, 0]),
-            ErrNo::ENOSYS.to_syscall_ret()
-        );
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_BRK, [0x4000, 0, 0, 0, 0, 0]),
-            ErrNo::ENOSYS.to_syscall_ret()
-        );
-    }
-
-    #[test]
-    fn brk_page_aligns_start_and_enforces_floor() {
-        // Unaligned max_vaddr (0x1004) rounds up to 0x2000
-        let mut cpu = make_elf_ecall_cpu(0x8000, 4);
-        let expected_start = 0x2000;
-        assert!(cpu.register_file.read(RegisterFile::STACK_PTR) >= expected_start);
-
-        // Query (0), values below start_brk, and equal to current all return start_brk
-        for req in [0, 1, ECALL_PC, expected_start - 1, expected_start] {
             assert_eq!(
-                run_ecall(&mut cpu, SYS_BRK, [req, 0, 0, 0, 0, 0]),
-                expected_start,
-                "unexpected result for brk(0x{req:x})"
+                run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, 0, 0, 0, 0]),
+                0
+            );
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, UIO_MAXIOV, 0, 0, 0]),
+                1024
+            );
+
+            // Invalid iovcnt: 1025, -1, u32::MAX, and (1 << 32) must all return EINVAL
+            for bad_cnt in [UIO_MAXIOV + 1, u64::MAX, u32::MAX as u64, 1u64 << 32] {
+                assert_eq!(
+                    run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, bad_cnt, 0, 0, 0]),
+                    ErrNo::EINVAL.to_syscall_ret(),
+                    "expected EINVAL for iovcnt={bad_cnt:#x}"
+                );
+            }
+
+            // Sum of iov_len overflowing i64::MAX -> EINVAL
+            write_iovecs(
+                &cpu.data_memory,
+                iov_addr,
+                &[(data_addr, i64::MAX.cast_unsigned()), (data_addr, 1)],
+            );
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, 2, 0, 0, 0]),
+                ErrNo::EINVAL.to_syscall_ret()
+            );
+
+            // Scatter readv
+            assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 0, 0, 0, 0]), 0);
+            write_iovecs(
+                &cpu.data_memory,
+                iov_addr,
+                &[(rd_addr, 4), (rd_addr + 8, 4)],
+            );
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_READV, [fd, iov_addr, 2, 0, 0, 0]),
+                8
+            );
+            assert_eq!(read_bytes(&cpu.data_memory, rd_addr, 4), b"AAAA");
+            assert_eq!(read_bytes(&cpu.data_memory, rd_addr + 8, 4), b"AAAA");
+
+            // Permission enforcement & partial-transfer cursor preservation
+            cpu.data_memory.set_test_regions(vec![
+                (0x1000, 0x1000, Permissions::READ | Permissions::WRITE),
+                (0x2000, 0x1000, Permissions::READ | Permissions::WRITE),
+                (0x3000, 0x1000, Permissions::READ | Permissions::WRITE),
+                (0x4000, 0x1000, Permissions::WRITE),
+            ]);
+            cpu.data_memory.write_bytes(0x3000, b"readonly").unwrap();
+            cpu.data_memory.set_permissions(0x3000, Permissions::READ);
+
+            assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 0, 0, 0, 0]), 0);
+            // Unwritable buffer fails without advancing fd cursor
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_READ, [fd, 0x3000, 4, 0, 0, 0]),
+                ErrNo::EFAULT.to_syscall_ret()
+            );
+            assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 0);
+
+            // Partial readv/writev stops at faulting 2nd iovec and returns bytes transferred
+            write_iovecs(&cpu.data_memory, 0x1800, &[(0x2000, 4), (0x3000, 4)]);
+            assert_eq!(run_ecall(&mut cpu, SYS_READV, [fd, 0x1800, 2, 0, 0, 0]), 4);
+            assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 4);
+
+            write_iovecs(&cpu.data_memory, 0x1800, &[(0x3000, 4), (0x4000, 4)]);
+            assert_eq!(run_ecall(&mut cpu, SYS_WRITEV, [fd, 0x1800, 2, 0, 0, 0]), 4);
+            assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 8);
+        }
+
+        #[test]
+        fn brk_alignment_growth_shrink_guard_and_flat_enosys() {
+            let mut flat = make_ecall_cpu(0x4000);
+            assert_eq!(
+                run_ecall(&mut flat, SYS_BRK, [0, 0, 0, 0, 0, 0]),
+                ErrNo::ENOSYS.to_syscall_ret()
+            );
+
+            let ram_size = 0x8000;
+            let mut cpu = make_elf_ecall_cpu(ram_size, 4);
+            let start_brk = 0x2000;
+            let sp = cpu.register_file.read(RegisterFile::STACK_PTR);
+            let limit = sp - STACK_GUARD;
+
+            // Floor & query checks
+            for req in [0, ECALL_PC, start_brk - 1, start_brk] {
+                assert_eq!(
+                    run_ecall(&mut cpu, SYS_BRK, [req, 0, 0, 0, 0, 0]),
+                    start_brk
+                );
+            }
+
+            // Unaligned growth zeroes only newly added bytes
+            cpu.data_memory
+                .write_bytes(start_brk, &vec![0xaa; 0x200])
+                .unwrap();
+            let first = start_brk + 17;
+            assert_eq!(run_ecall(&mut cpu, SYS_BRK, [first, 0, 0, 0, 0, 0]), first);
+            assert_filled(&cpu.data_memory, start_brk, 17, 0x00);
+            assert_filled(&cpu.data_memory, first, 0x200 - 17, 0xaa);
+
+            // Shrink preserves lower heap and re-zeroes on regrow
+            cpu.data_memory.write_bytes(start_brk, &[0x55; 17]).unwrap();
+            let mid = start_brk + 8;
+            assert_eq!(run_ecall(&mut cpu, SYS_BRK, [mid, 0, 0, 0, 0, 0]), mid);
+            assert_eq!(run_ecall(&mut cpu, SYS_BRK, [first, 0, 0, 0, 0, 0]), first);
+            assert_filled(&cpu.data_memory, start_brk, 8, 0x55);
+            assert_filled(&cpu.data_memory, mid, 9, 0x00);
+
+            // Stack guard and RAM ceiling enforcement
+            cpu.data_memory
+                .write_bytes(limit, &vec![0xdd; STACK_GUARD as usize])
+                .unwrap();
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_BRK, [limit + 1, 0, 0, 0, 0, 0]),
+                first
+            );
+            assert_eq!(run_ecall(&mut cpu, SYS_BRK, [limit, 0, 0, 0, 0, 0]), limit);
+            assert_filled(&cpu.data_memory, limit, STACK_GUARD as usize, 0xdd);
+
+            cpu.register_file
+                .write(RegisterFile::STACK_PTR, ram_size + 2 * STACK_GUARD);
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_BRK, [ram_size + 1, 0, 0, 0, 0, 0]),
+                limit
+            );
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_BRK, [ram_size, 0, 0, 0, 0, 0]),
+                ram_size
+            );
+
+            // sp < STACK_GUARD blocks growth without underflow, still allows shrink
+            cpu.register_file
+                .write(RegisterFile::STACK_PTR, STACK_GUARD - 16);
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_BRK, [start_brk, 0, 0, 0, 0, 0]),
+                start_brk
+            );
+            assert_eq!(
+                run_ecall(&mut cpu, SYS_BRK, [start_brk + 16, 0, 0, 0, 0, 0]),
+                start_brk
             );
         }
-
-        // Already page-aligned max_vaddr (0x1000 + 0x1000 = 0x2000) stays at 0x2000
-        let mut aligned_cpu = make_elf_ecall_cpu(0x8000, PAGE_SIZE);
-        assert_eq!(
-            run_ecall(&mut aligned_cpu, SYS_BRK, [0, 0, 0, 0, 0, 0]),
-            0x2000
-        );
-    }
-
-    #[test]
-    fn brk_grow_zeroes_only_new_range_including_unaligned() {
-        let mut cpu = make_elf_ecall_cpu(0x8000, 4);
-        let start_brk = 0x2000;
-        let total_scratch = 0x400;
-
-        // Fill heap area and memory above new_brk with sentinel 0xAA
-        cpu.data_memory
-            .write_bytes(start_brk, &vec![0xAA; total_scratch])
-            .unwrap();
-
-        // First growth (unaligned): only [start_brk, first) may be zeroed
-        let first = start_brk + 17;
-        assert_eq!(run_ecall(&mut cpu, SYS_BRK, [first, 0, 0, 0, 0, 0]), first);
-        assert_filled(&cpu.data_memory, start_brk, 17, 0x00);
-        assert_filled(&cpu.data_memory, first, total_scratch - 17, 0xAA);
-
-        // Populate active heap, then grow again (unaligned across 8-byte slots)
-        cpu.data_memory
-            .write_bytes(start_brk, &vec![0x55; 17])
-            .unwrap();
-        let second = first + 23;
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_BRK, [second, 0, 0, 0, 0, 0]),
-            second
-        );
-        assert_filled(&cpu.data_memory, start_brk, 17, 0x55);
-        assert_filled(&cpu.data_memory, first, 23, 0x00);
-        assert_filled(&cpu.data_memory, second, total_scratch - 40, 0xAA);
-    }
-
-    #[test]
-    fn brk_shrink_rezeroes_on_regrow_and_ignores_low_sp() {
-        let mut cpu = make_elf_ecall_cpu(0x8000, 4);
-        let start_brk = 0x2000;
-        let high = start_brk + 0x200;
-        let mid = start_brk + 0x80;
-
-        assert_eq!(run_ecall(&mut cpu, SYS_BRK, [high, 0, 0, 0, 0, 0]), high);
-        cpu.data_memory
-            .write_bytes(start_brk, &vec![0xCC; 0x200])
-            .unwrap();
-
-        // Shrink to mid: keeps [start_brk, mid) intact
-        assert_eq!(run_ecall(&mut cpu, SYS_BRK, [mid, 0, 0, 0, 0, 0]), mid);
-        assert_filled(&cpu.data_memory, start_brk, 0x80, 0xCC);
-
-        // Below-floor request leaves break at mid
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_BRK, [start_brk - 1, 0, 0, 0, 0, 0]),
-            mid
-        );
-
-        // Regrow to high: preserves [start_brk, mid) and re-zeroes [mid, high)
-        assert_eq!(run_ecall(&mut cpu, SYS_BRK, [high, 0, 0, 0, 0, 0]), high);
-        assert_filled(&cpu.data_memory, start_brk, 0x80, 0xCC);
-        assert_filled(&cpu.data_memory, mid, 0x180, 0x00);
-
-        // sp < STACK_GUARD: saturating_sub yields limit = 0 so growth fails without wrapping,
-        // while shrinking still succeeds
-        cpu.register_file
-            .write(RegisterFile::STACK_PTR, STACK_GUARD - 16);
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_BRK, [high + 0x100, 0, 0, 0, 0, 0]),
-            high
-        );
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_BRK, [start_brk, 0, 0, 0, 0, 0]),
-            start_brk
-        );
-    }
-
-    #[test]
-    fn brk_enforces_stack_guard_and_ram_ceiling() {
-        let ram_size = 0x8000;
-        let mut cpu = make_elf_ecall_cpu(ram_size, 4);
-        let start_brk = 0x2000;
-        let sp = cpu.register_file.read(RegisterFile::STACK_PTR);
-        let limit = sp - STACK_GUARD;
-        let guard_len = STACK_GUARD as usize;
-
-        // Protect guard zone [limit, sp) with a sentinel
-        cpu.data_memory
-            .write_bytes(limit, &vec![0xDD; guard_len])
-            .unwrap();
-
-        // Past guard limit fails and leaves break unchanged
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_BRK, [limit + 1, 0, 0, 0, 0, 0]),
-            start_brk
-        );
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_BRK, [u64::MAX, 0, 0, 0, 0, 0]),
-            start_brk
-        );
-
-        // Exact guard limit succeeds; one byte past it still fails; guard bytes stay intact
-        assert_eq!(run_ecall(&mut cpu, SYS_BRK, [limit, 0, 0, 0, 0, 0]), limit);
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_BRK, [limit + 1, 0, 0, 0, 0, 0]),
-            limit
-        );
-        assert_filled(&cpu.data_memory, limit, guard_len, 0xDD);
-
-        // Push sp past RAM so end_addr() (bytes, not u64 slots) is the active ceiling
-        cpu.register_file
-            .write(RegisterFile::STACK_PTR, ram_size + 2 * STACK_GUARD);
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_BRK, [ram_size + 1, 0, 0, 0, 0, 0]),
-            limit
-        );
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_BRK, [ram_size, 0, 0, 0, 0, 0]),
-            ram_size
-        );
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_BRK, [ram_size + 1, 0, 0, 0, 0, 0]),
-            ram_size
-        );
-    }
-
-    #[test]
-    fn sc_permission_and_oob_preserve_reservation() {
-        let program = [
-            0x100a_37af, // lr.d x15, (x20)
-            0x185a_382f, // sc.d x16, x5, (x20)
-        ];
-        let mut cpu = Cpu::new(&program, 0, 0, 1 << 12).unwrap();
-        cpu.data_memory.set_test_regions(vec![
-            (0x2000, 0x1000, Permissions::READ | Permissions::WRITE),
-            // Gap at [0x3000, 0x4000)
-            (0x4000, 0x1000, Permissions::READ | Permissions::WRITE),
-        ]);
-        cpu.register_file.write(20, 0x2000);
-        cpu.register_file.write(5, 0x42);
-        cpu.register_file.write(16, 0xdead);
-
-        let expected_res = Some(ReservationSet {
-            addr: 0x2000,
-            size: DataSize::DoubleWord,
-        });
-
-        // Establish reservation, then make target read-only
-        cpu.step().unwrap();
-        assert_eq!(cpu.reservation_set, expected_res);
-        cpu.data_memory.set_permissions(0x2000, Permissions::READ);
-
-        // sc.d traps without advancing pc, clobbering rd, or consuming reservation
-        assert_eq!(
-            cpu.step(),
-            Err(CpuStepError::DataMemory(AddrError::PermissionDenied {
-                addr: 0x2000
-            }))
-        );
-        assert_eq!(cpu.pc, 4);
-        assert_eq!(cpu.register_file.read(16), 0xdead);
-        assert_eq!(cpu.reservation_set, expected_res);
-
-        // Alignment error takes precedence over permission error on a read-only region
-        cpu.register_file.write(20, 0x2004);
-        assert_eq!(
-            cpu.step(),
-            Err(CpuStepError::DataMemory(AddrError::Misaligned {
-                addr: 0x2004,
-                proper_align: 8
-            }))
-        );
-        assert_eq!(cpu.pc, 4);
-        assert_eq!(cpu.reservation_set, expected_res);
-
-        // Restoring WRITE lets the preserved reservation succeed
-        cpu.register_file.write(20, 0x2000);
-        cpu.data_memory
-            .set_permissions(0x2000, Permissions::READ | Permissions::WRITE);
-        assert_eq!(cpu.step(), Ok(ExecutionResult::Continue));
-        assert_eq!(cpu.register_file.read(16), 0);
-        assert_eq!(
-            cpu.data_memory
-                .read(0x2000, DataSize::DoubleWord, SignExtend::Zero)
-                .unwrap(),
-            0x42
-        );
-        assert_eq!(cpu.reservation_set, None);
-
-        // Out-of-range sc.d also leaves pc, rd, and reservation untouched
-        cpu.pc = 0;
-        cpu.step().unwrap();
-        cpu.register_file.write(20, 0x3000);
-        cpu.register_file.write(16, 0xbeef);
-        assert_eq!(
-            cpu.step(),
-            Err(CpuStepError::DataMemory(AddrError::OutOfRange {
-                addr: 0x3000
-            }))
-        );
-        assert_eq!(cpu.pc, 4);
-        assert_eq!(cpu.register_file.read(16), 0xbeef);
-        assert_eq!(cpu.reservation_set, expected_res);
-    }
-
-    fn write_iovecs(mem: &DataMemory, addr: u64, vecs: &[(u64, u64)]) {
-        for (i, &(base, len)) in vecs.iter().enumerate() {
-            let entry = addr + (i as u64) * 16;
-            mem.write(entry, base, DataSize::DoubleWord).unwrap();
-            mem.write(entry + 8, len, DataSize::DoubleWord).unwrap();
-        }
-    }
-
-    #[test]
-    fn ecall_io_permissions_and_fd_cursor() {
-        let dir = tempdir().unwrap();
-        let file_path = dir.path().join("perms.bin");
-        let mut cpu = make_ecall_cpu(0x6000);
-        cpu.data_memory.set_test_regions(vec![
-            (0x1000, 0x1000, Permissions::READ | Permissions::WRITE), // path + iovecs
-            (0x2000, 0x1000, Permissions::READ | Permissions::WRITE), // rw buffer
-            (0x3000, 0x1000, Permissions::READ | Permissions::WRITE), // seeded, then R
-            (0x4000, 0x1000, Permissions::WRITE),                     // wo buffer
-                                                                      // Gap at [0x5000, 0x6000)
-        ]);
-
-        let path_addr = 0x1000;
-        let iov_addr = 0x1800;
-        let rw_addr = 0x2000;
-        let ro_addr = 0x3000;
-        let wo_addr = 0x4000;
-        let gap_addr = 0x5000;
-
-        write_cstr(&cpu.data_memory, path_addr, file_path.to_str().unwrap());
-        cpu.data_memory.write_bytes(rw_addr, b"abcdefgh").unwrap();
-        cpu.data_memory.write_bytes(ro_addr, b"readonly").unwrap();
-        cpu.data_memory.set_permissions(ro_addr, Permissions::READ);
-
-        let fd = run_ecall(
-            &mut cpu,
-            SYS_OPENAT,
-            [AT_FDCWD, path_addr, O_RDWR | O_CREAT | O_TRUNC, 0o644, 0, 0],
-        );
-
-        // sys_write / sys_writev: READ-only succeeds; WRITE-only fails without advancing fd
-        assert_eq!(run_ecall(&mut cpu, SYS_WRITE, [fd, ro_addr, 8, 0, 0, 0]), 8);
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_WRITE, [fd, wo_addr, 4, 0, 0, 0]),
-            ErrNo::EFAULT.to_syscall_ret()
-        );
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 8);
-
-        write_iovecs(&cpu.data_memory, iov_addr, &[(ro_addr, 4), (wo_addr, 4)]);
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, 2, 0, 0, 0]),
-            4
-        );
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 12);
-
-        write_iovecs(&cpu.data_memory, iov_addr, &[(wo_addr, 4)]);
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_WRITEV, [fd, iov_addr, 1, 0, 0, 0]),
-            ErrNo::EFAULT.to_syscall_ret()
-        );
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 12);
-
-        // Crossing R -> W fails without advancing fd
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_WRITE, [fd, 0x3ffe, 4, 0, 0, 0]),
-            ErrNo::EFAULT.to_syscall_ret()
-        );
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 12);
-
-        // sys_read: READ-only, gap, and RW->R fail before consuming bytes from fd
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_READ, [fd, ro_addr, 4, 0, 0, 0]),
-            ErrNo::EFAULT.to_syscall_ret()
-        );
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 0);
-
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_READ, [fd, gap_addr, 4, 0, 0, 0]),
-            ErrNo::EFAULT.to_syscall_ret()
-        );
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 0);
-
-        cpu.data_memory.write_bytes(0x2ffe, &[0xaa, 0xaa]).unwrap();
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_READ, [fd, 0x2ffe, 4, 0, 0, 0]),
-            ErrNo::EFAULT.to_syscall_ret()
-        );
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 0);
-        let mut edge = [0u8; 2];
-        cpu.data_memory.read_into(0x2ffe, &mut edge).unwrap();
-        assert_eq!(edge, [0xaa, 0xaa]);
-
-        // sys_read into WRITE-only buffer succeeds
-        assert_eq!(run_ecall(&mut cpu, SYS_READ, [fd, wo_addr, 4, 0, 0, 0]), 4);
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 4);
-        cpu.data_memory.set_permissions(wo_addr, Permissions::READ);
-        let mut got = [0u8; 4];
-        cpu.data_memory.read_into(wo_addr, &mut got).unwrap();
-        assert_eq!(&got, b"read");
-        cpu.data_memory.set_permissions(wo_addr, Permissions::WRITE);
-
-        // sys_readv: unwritable first iovec returns EFAULT without consuming fd
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 0, 0, 0, 0]), 0);
-        write_iovecs(&cpu.data_memory, iov_addr, &[(ro_addr, 4), (rw_addr, 4)]);
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_READV, [fd, iov_addr, 2, 0, 0, 0]),
-            ErrNo::EFAULT.to_syscall_ret()
-        );
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 0);
-
-        // sys_readv: unwritable second iovec keeps the first read and stops before advancing further
-        write_iovecs(&cpu.data_memory, iov_addr, &[(rw_addr, 4), (ro_addr, 4)]);
-        assert_eq!(
-            run_ecall(&mut cpu, SYS_READV, [fd, iov_addr, 2, 0, 0, 0]),
-            4
-        );
-        assert_eq!(run_ecall(&mut cpu, SYS_LSEEK, [fd, 0, 1, 0, 0, 0]), 4);
-        let mut rw_buf = [0u8; 8];
-        cpu.data_memory.read_into(rw_addr, &mut rw_buf).unwrap();
-        assert_eq!(&rw_buf, b"readefgh");
-
-        assert_eq!(run_ecall(&mut cpu, SYS_CLOSE, [fd, 0, 0, 0, 0, 0]), 0);
     }
 }
